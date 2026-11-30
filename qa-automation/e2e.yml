@@ -408,9 +408,12 @@
           Kuadrant operator started before its Authorino or Limitador
           dependencies finished installing and never re-checked (a bootstrap
           defect — the e2e cannot fix it, and the tier never converges to
-          Active). Remediate with 'oc rollout restart
-          deployment/kuadrant-operator-controller-manager -n
-          kuadrant-system', wait ~2 min, and rerun.
+          Active). Remediate with 'oc delete pod -n kuadrant-system -l
+          app=kuadrant' and rerun. Delete the POD, not a rollout restart —
+          OLM owns the operator Deployment and silently reverts rollout
+          restarts (verified live: the new ReplicaSet scales back to 0 and
+          the original pod keeps running). The tier converges to Active
+          within ~2 min of the pod deletion.
 
     # ========================================================================
     # MODULE 1 — Deploy the model for inference
