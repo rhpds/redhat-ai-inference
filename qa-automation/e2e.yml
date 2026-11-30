@@ -24,7 +24,8 @@
 #
 # Scope:
 #   - Preflight (M0): chart-provided platform signals (rhods CSV, DSC, MaaS
-#     gateway, Kueue ClusterQueue, accelerator config, MaaS tier) — all
+#     gateway, Kueue ClusterQueue, accelerator config, MaaS tier incl. the
+#     Kuadrant dependency-race guard) — all
 #     GitOps-managed by the app-of-apps charts (automation/gitops/) and
 #     synced by ArgoCD; this playbook never applies platform resources
 #   - Module 1: Deploy the GPT-OSS 20B (essential variant) LLMInferenceService
@@ -380,6 +381,36 @@
       until: tier_policy.resources | length > 0
       retries: 10
       delay: 15
+
+    - name: "M0 | ENV | VERIFY — MaaS tier is not stuck in the Kuadrant dependency race"
+      # Do NOT require Active phases here: the tier subscription is
+      # intentionally Failed until Module 3 publishes the model
+      # (maas-tier/values.yaml — it references the student's MaaSModelRef,
+      # which only exists after the Module 3 apply; the tier converges to
+      # Active then). The M3 VERIFYs check the Active phases at the right
+      # time, after publication.
+      #
+      # The Kuadrant dependency race has a unique fingerprint instead: the
+      # Kuadrant operator checks its dependency operators (Authorino,
+      # Limitador) only once, at pod startup. When it wins the race against
+      # the OLM installs it caches "not installed" forever and the tier
+      # status carries "... is not installed, please restart Kuadrant
+      # Operator pod ..." — while ArgoCD stays Synced+Healthy and the tier
+      # NEVER converges, so Module 3 (and this e2e) can never pass. Catch
+      # the fingerprint here so the run dies in minute one with the
+      # remediation instead of ~40 min later at the M3 VERIFYs.
+      ansible.builtin.assert:
+        that:
+          - "'restart Kuadrant Operator' not in (tier_sub.resources | to_json)"
+          - "'restart Kuadrant Operator' not in (tier_policy.resources | to_json)"
+        fail_msg: >-
+          The MaaS tier is stuck in the Kuadrant dependency race: the
+          Kuadrant operator started before its Authorino or Limitador
+          dependencies finished installing and never re-checked (a bootstrap
+          defect — the e2e cannot fix it, and the tier never converges to
+          Active). Remediate with 'oc rollout restart
+          deployment/kuadrant-operator-controller-manager -n
+          kuadrant-system', wait ~2 min, and rerun.
 
     # ========================================================================
     # MODULE 1 — Deploy the model for inference
