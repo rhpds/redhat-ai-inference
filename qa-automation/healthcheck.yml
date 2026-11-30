@@ -12,9 +12,11 @@
 # Scope:
 #   Only checks resources deployed by provisioning automation: RHOAI 3.6-ea2
 #   (DataScienceCluster, EvalHub, MLflow), the GPU worker node, the RHOAI
-#   dashboard route, and the MaaS API. Does NOT check anything students
-#   deploy during the lab (model, app) — the e2e.yml playbook validates
-#   those after the lab.
+#   dashboard route, the MaaS API, and the MaaS tier CRs (present and not
+#   stuck in the Kuadrant dependency race — Active phases are only expected
+#   after Module 3 publishes the model, so the e2e checks those). Does NOT
+#   check anything students deploy during the lab (model, app) — the
+#   e2e.yml playbook validates those after the lab.
 #
 # When it runs:
 #   - Triggered by ops via the ZT Runner /stream/qa/healthcheck endpoint
@@ -152,7 +154,62 @@
       register: maas_api
       failed_when: maas_api.resources | length == 0
 
-    # -- Check 6: EvalHub server (RHOAI 3.6-ea2) -----------------------------
+    # -- Check 6: MaaS tier (maas-tier chart) — not stuck in the Kuadrant ---
+    # -- dependency race ------------------------------------------------------
+    # The tier CRs are provisioned by the maas-tier ArgoCD chart (app
+    # rhai-maas-tier) — learners have NO RBAC in models-as-a-service, so
+    # this is provisioning territory and belongs in this healthcheck.
+    #
+    # Do NOT require Active phases: the subscription is intentionally
+    # Failed until Module 3 publishes the lab model (maas-tier/values.yaml
+    # — it references the student's MaaSModelRef, which only exists after
+    # the Module 3 apply). The e2e checks the Active phases at the right
+    # time, after publication.
+    #
+    # The Kuadrant dependency race has a unique fingerprint instead: the
+    # Kuadrant operator checks its dependency operators (Authorino,
+    # Limitador) only once, at pod startup. When it wins the race against
+    # the OLM installs it caches "not installed" forever and the tier
+    # status carries "... is not installed, please restart Kuadrant
+    # Operator pod ..." — while ArgoCD reports the app Synced+Healthy and
+    # the maas-api pod serves /health 200 (yet every key-mint call returns
+    # 500 AUTH_FAILURE). The tier NEVER converges on such a cluster, so
+    # Module 3 can never pass. Catch the fingerprint here, at provision
+    # time, with the remediation.
+    - name: MaaS tier subscription exists in models-as-a-service
+      kubernetes.core.k8s_info:
+        api_version: maas.opendatahub.io/v1alpha1
+        kind: MaaSSubscription
+        name: maas-free-subscription
+        namespace: models-as-a-service
+      register: tier_sub
+      failed_when: tier_sub.resources | length == 0
+
+    - name: MaaS tier auth policy exists in models-as-a-service
+      kubernetes.core.k8s_info:
+        api_version: maas.opendatahub.io/v1alpha1
+        kind: MaaSAuthPolicy
+        name: maas-free-subscription-policy
+        namespace: models-as-a-service
+      register: tier_policy
+      failed_when: tier_policy.resources | length == 0
+
+    - name: MaaS tier is not stuck in the Kuadrant dependency race
+      ansible.builtin.assert:
+        that:
+          - "'restart Kuadrant Operator' not in (tier_sub.resources | to_json)"
+          - "'restart Kuadrant Operator' not in (tier_policy.resources | to_json)"
+        fail_msg: >-
+          The MaaS tier is stuck in the Kuadrant dependency race: the
+          Kuadrant operator started before its Authorino or Limitador
+          dependencies finished installing and never re-checked, so the
+          tier never converges (ArgoCD stays green throughout — only the
+          tier status tells the truth, and Module 3 depends on it).
+          Remediate with 'oc rollout restart
+          deployment/kuadrant-operator-controller-manager -n
+          kuadrant-system', wait ~2 min, and rerun this healthcheck.
+
+    # -- Check 8: EvalHub server (RHOAI 3.6-ea2) -----------------------------
     # Module 2 runs evaluations through the EvalHub service (the Evaluations
     # page and the evalhub CLI both talk to it). The deployment is
     # provisioned by the maas chart; Module 2 depends on it being Running.
@@ -169,7 +226,7 @@
         | selectattr('type', 'eq', 'Available') | selectattr('status', 'eq', 'True')
         | list | length > 0)
 
-    # -- Check 7: MLflow server (RHOAI 3.6-ea2) ------------------------------
+    # -- Check 9: MLflow server (RHOAI 3.6-ea2) ------------------------------
     # Module 2 logs evaluation runs to MLflow (the eval jobs' sidecars push
     # metrics to the tracking URI in the EvalHub CR). The deployment is
     # provisioned by the maas chart alongside EvalHub.
