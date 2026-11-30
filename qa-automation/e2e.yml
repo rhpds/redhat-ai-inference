@@ -36,9 +36,10 @@
 #     + MLflow tracking, and the repeatable config-file run). The dashboard
 #     evaluation form (Ex 3) is UI-only — manual checklist
 #   - Module 3: Verify MaaS publication (MaaSModelRef, chart-provided
-#     maas-free-subscription tier), the MaaS gateway, inference through the
-#     gateway with an API key, and Kueue quota gating (scale to 2 → the
-#     second replica stays SchedulingGated → scale back)
+#     maas-free-subscription tier, incl. the per-model Kuadrant race guard),
+#     the MaaS gateway, inference through the gateway with an API key, and
+#     Kueue quota gating (scale to 2 → the second replica stays
+#     SchedulingGated → scale back)
 #   - Module 4: Deploy the maas-chat-client app (ConfigMap + Deployment) and
 #     exercise the request loop via oc exec
 #   - Module 5: Component verification (model server + gateway + app healthy),
@@ -943,6 +944,40 @@
         tier_sub.resources[0].status.phase | default('') == 'Active'
       retries: 20
       delay: 15
+      # Don't fail on retry exhaustion — the race guard below reports the
+      # cause and the remediation.
+      ignore_errors: true
+
+    - name: "M3 | VERIFY — subscription Active, or report the Kuadrant dependency race (per-model TRLP variant)"
+      # The M0/healthcheck fingerprint guard cannot catch the per-model
+      # variant: the TokenRateLimitPolicy only exists once this module
+      # publishes the model, so the race fingerprint appears at M3 time —
+      # after the healthcheck and M0 have already passed (observed live on
+      # sandbox4337: healthcheck green, M0 green, and the first e2e run
+      # still died here with a generic retry-exhausted failure and no
+      # remediation hint). This assert runs after the retry window above,
+      # when the fingerprint is reliably present, and names the fix.
+      ansible.builtin.assert:
+        that:
+          - tier_sub.resources | length > 0
+          - tier_sub.resources[0].status.phase | default('') == 'Active'
+        fail_msg: >-
+          MaaS tier subscription did not reach Active (phase: {{ tier_sub.resources
+          | map(attribute='status.phase') | join(',') | default('resource missing', true) }}).
+          {% if 'restart Kuadrant Operator' in (tier_sub.resources | to_json) %}
+          The tier is stuck in the Kuadrant dependency race, per-model TRLP
+          variant: the Kuadrant operator started before its Limitador
+          dependency finished installing and never re-checked, and the
+          fingerprint only appears now, after Module 3 published the model.
+          Remediate with 'oc delete pod -n kuadrant-system -l app=kuadrant'
+          and rerun. Delete the POD, not a rollout restart — OLM owns the
+          operator Deployment and silently reverts rollout restarts. The
+          tier converges to Active within ~2 min of the pod deletion.
+          {% else %}
+          No Kuadrant race fingerprint found — check the maas-controller
+          logs (redhat-ods-applications) and the MaaSSubscription status
+          for the real cause.
+          {% endif %}
 
     - name: "M3 | VERIFY — MaaS tier auth policy is Active (provisioned by the maas-tier chart)"
       # A subscription without a matching policy returns HTTP 429; a policy
