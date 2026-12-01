@@ -57,6 +57,17 @@
 #   - Via ZT Runner: /stream/qa/e2e
 #   - Or manually: ansible-playbook qa-automation/e2e.yml
 #
+# Stream cadence (IMPORTANT for the browser SSE view):
+#   The Showroom SSE stream has no heartbeat, and intermediaries
+#   (the OpenShift router in particular) idle-timeout silent connections —
+#   the browser then hangs on the last line forever. Every polling task
+#   must therefore emit output at least every ~30s: the default callback
+#   prints a FAILED-RETRYING line per failed until attempt, so oc-wait
+#   loops use --timeout=20s + delay:10 (~30s between lines) and
+#   k8s_info polls use delay:15. Async tasks (M2 evals) emit ASYNC POLL
+#   updates every 10s. Do NOT introduce waits with silent stretches
+#   longer than ~30s.
+#
 # Prerequisites:
 #   - Fresh cluster with RHOAI 3.6-ea2 + MaaS enabled + GPU node
 #     (healthcheck.yml passes first)
@@ -304,11 +315,11 @@
       ansible.builtin.command: >-
         oc wait csv -n redhat-ods-operator
         -l operators.coreos.com/rhods-operator.redhat-ods-operator
-        --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s
+        --for=jsonpath='{.status.phase}'=Succeeded --timeout=20s
       register: result
       until: result.rc == 0
-      retries: 15
-      delay: 30
+      retries: 45
+      delay: 10
       changed_when: false
 
     - name: "M0 | ENV | Polling for DSC Ready (retries expected, ~10 min)"
@@ -322,8 +333,8 @@
         dsc.resources[0].status.conditions | default([])
         | selectattr('type', 'eq', 'Ready') | selectattr('status', 'eq', 'True')
         | list | length > 0)
-      retries: 20
-      delay: 30
+      retries: 40
+      delay: 15
 
     - name: "M0 | ENV | Polling for the MaaS gateway to be Programmed"
       kubernetes.core.k8s_info:
@@ -337,8 +348,8 @@
         gw.resources[0].status.conditions | default([])
         | selectattr('type', 'eq', 'Programmed') | selectattr('status', 'eq', 'True')
         | list | length > 0
-      retries: 10
-      delay: 30
+      retries: 20
+      delay: 15
 
     - name: "M0 | ENV | Polling for the Kueue ClusterQueue default (operator-configs chart)"
       # The ClusterQueue carries the lab's GPU quota (nvidia.com/gpu: 1) —
@@ -559,13 +570,16 @@
       # CRs once metadata.generation moves past status.observedGeneration
       # (the staleness check never clears even when Ready) — the jsonpath
       # form evaluates the raw condition status and does not stale-check.
+      # 20s wait + 10s delay keeps a FAILED-RETRYING line flowing every
+      # ~30s so the browser SSE stream never goes silent (see the header
+      # cadence note).
       ansible.builtin.command: >-
         oc wait --for='jsonpath={.status.conditions[?(@.type=="Ready")].status}=True'
-        llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=60s
+        llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=20s
       register: result
       until: result.rc == 0
-      retries: 30
-      delay: 30
+      retries: 90
+      delay: 10
 
     - name: "M1 | Get the inference gateway advertised hostnames"
       kubernetes.core.k8s_info:
@@ -635,11 +649,11 @@
         - name: "M1 | Wait for the restarted model pod to be Ready"
           ansible.builtin.command: >-
             oc wait --for='jsonpath={.status.conditions[?(@.type=="Ready")].status}=True'
-            llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=60s
+            llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=20s
           register: m1_heal_wait
           until: m1_heal_wait.rc == 0
-          retries: 40
-          delay: 15
+          retries: 60
+          delay: 10
           changed_when: false
 
         - name: "M1 | Re-probe the serving endpoint after the self-heal"
@@ -930,11 +944,11 @@
           - llminferenceservice/{{ model_name }}
           - -n
           - "{{ project_name }}"
-          - --timeout=60s
+          - --timeout=20s
       register: llis_gateway_wait
       until: llis_gateway_wait.rc == 0
-      retries: 10
-      delay: 15
+      retries: 25
+      delay: 10
       changed_when: true
 
     - name: "M3 | VERIFY — vLLM listener survived the route re-roll (cert-churn race guard)"
@@ -969,11 +983,11 @@
       when: (m3_listener.stdout | default('000') | trim) == '000'
       ansible.builtin.command: >-
         oc wait --for='jsonpath={.status.conditions[?(@.type=="Ready")].status}=True'
-        llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=60s
+        llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=20s
       register: m3_heal_wait
       until: m3_heal_wait.rc == 0
-      retries: 40
-      delay: 15
+      retries: 60
+      delay: 10
       changed_when: false
 
     - name: "M3 | Re-VERIFY the listener after the self-heal"
@@ -986,7 +1000,7 @@
       register: m3_listener_after
       until: (m3_listener_after.stdout | default('000') | trim) != '000'
       retries: 40
-      delay: 15
+      delay: 10
       changed_when: false
 
     - name: "M3 | Publish the model to MaaS (skipped if already published)"
