@@ -602,19 +602,60 @@
       no_log: true
 
     - name: "M1 | VERIFY — serving endpoint accepts authenticated requests"
-      ansible.builtin.uri:
-        url: "{{ model_url.stdout }}/v1/models"
-        method: GET
-        headers:
-          Authorization: "Bearer {{ model_token.stdout }}"
-        validate_certs: false
-        status_code: 200
-      register: m1_models
-      until: m1_models.status | default(0) == 200
-      retries: 10
-      delay: 10
-      changed_when: false
-      no_log: true
+      # Block/rescue self-heal: a route re-roll (here, or in a previous
+      # run's M3 re-attach) can regenerate the kserve self-signed cert
+      # secret, and vLLM's SSL cert reloader sometimes dies on the
+      # transiently-deleted cert files — the process stays up but nothing
+      # listens on 8080 anymore, and the LLIS Ready condition stays True
+      # throughout (observed live on sandbox4739: served fine until the
+      # re-roll, connection-refused forever after). When the probe exhausts
+      # its retries, restart the model pod and probe again instead of
+      # failing the run.
+      block:
+        - name: "M1 | Probe the serving endpoint"
+          ansible.builtin.uri:
+            url: "{{ model_url.stdout }}/v1/models"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ model_token.stdout }}"
+            validate_certs: false
+            status_code: 200
+          register: m1_models
+          until: m1_models.status | default(0) == 200
+          retries: 10
+          delay: 10
+          changed_when: false
+          no_log: true
+      rescue:
+        - name: "M1 | Self-heal — restart the model pod (dead vLLM listener, cert-churn race)"
+          ansible.builtin.command: >-
+            oc delete pod -n {{ project_name }} -l app.kubernetes.io/component=llminferenceservice-workload
+          changed_when: true
+
+        - name: "M1 | Wait for the restarted model pod to be Ready"
+          ansible.builtin.command: >-
+            oc wait --for='jsonpath={.status.conditions[?(@.type=="Ready")].status}=True'
+            llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=60s
+          register: m1_heal_wait
+          until: m1_heal_wait.rc == 0
+          retries: 40
+          delay: 15
+          changed_when: false
+
+        - name: "M1 | Re-probe the serving endpoint after the self-heal"
+          ansible.builtin.uri:
+            url: "{{ model_url.stdout }}/v1/models"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ model_token.stdout }}"
+            validate_certs: false
+            status_code: 200
+          register: m1_models
+          until: m1_models.status | default(0) == 200
+          retries: 60
+          delay: 15
+          changed_when: false
+          no_log: true
 
     - name: "M1 | VERIFY — model returns a chat completion"
       ansible.builtin.uri:
@@ -895,6 +936,58 @@
       retries: 10
       delay: 15
       changed_when: true
+
+    - name: "M3 | VERIFY — vLLM listener survived the route re-roll (cert-churn race guard)"
+      # The re-attach above re-rolled the HTTPRoute, which can regenerate
+      # the kserve self-signed cert secret. While kubelet re-syncs the mount
+      # the cert files transiently disappear, and vLLM's SSL cert reloader
+      # can die on the 'deleted' event — the process stays up but nothing
+      # listens on 8080, and the LLIS Ready condition stays True, so the
+      # settle-wait above passes while the backend is broken (observed live
+      # on sandbox4739: served fine until the re-roll, connection-refused
+      # forever after). A delay cannot fix this — once the reloader dies the
+      # listener never returns on its own — so probe the listener and
+      # self-heal with a pod restart. http_code 000 means the connection
+      # failed; ANY other status proves the listener is alive (auth is
+      # enforced at the gateway, not in-pod).
+      ansible.builtin.shell: >-
+        oc exec -n {{ project_name }} -c main $(oc get pods -n {{ project_name }}
+        -l app.kubernetes.io/component=llminferenceservice-workload
+        -o jsonpath='{.items[0].metadata.name}') --
+        curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://localhost:8080/v1/models
+      register: m3_listener
+      changed_when: false
+      failed_when: false
+
+    - name: "M3 | Self-heal — restart the model pod when the cert churn killed the listener"
+      when: (m3_listener.stdout | default('000') | trim) == '000'
+      ansible.builtin.command: >-
+        oc delete pod -n {{ project_name }} -l app.kubernetes.io/component=llminferenceservice-workload
+      changed_when: true
+
+    - name: "M3 | Wait for the model pod to recover after the self-heal"
+      when: (m3_listener.stdout | default('000') | trim) == '000'
+      ansible.builtin.command: >-
+        oc wait --for='jsonpath={.status.conditions[?(@.type=="Ready")].status}=True'
+        llminferenceservice/{{ model_name }} -n {{ project_name }} --timeout=60s
+      register: m3_heal_wait
+      until: m3_heal_wait.rc == 0
+      retries: 40
+      delay: 15
+      changed_when: false
+
+    - name: "M3 | Re-VERIFY the listener after the self-heal"
+      when: (m3_listener.stdout | default('000') | trim) == '000'
+      ansible.builtin.shell: >-
+        oc exec -n {{ project_name }} -c main $(oc get pods -n {{ project_name }}
+        -l app.kubernetes.io/component=llminferenceservice-workload
+        -o jsonpath='{.items[0].metadata.name}') --
+        curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://localhost:8080/v1/models
+      register: m3_listener_after
+      until: (m3_listener_after.stdout | default('000') | trim) != '000'
+      retries: 40
+      delay: 15
+      changed_when: false
 
     - name: "M3 | Publish the model to MaaS (skipped if already published)"
       kubernetes.core.k8s:
