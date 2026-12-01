@@ -955,20 +955,29 @@
       # The re-attach above re-rolled the HTTPRoute, which can regenerate
       # the kserve self-signed cert secret. While kubelet re-syncs the mount
       # the cert files transiently disappear, and vLLM's SSL cert reloader
-      # can die on the 'deleted' event — the process stays up but nothing
-      # listens on 8080, and the LLIS Ready condition stays True, so the
+      # can die on the 'deleted' event — the process stays up but the
+      # listener dies, and the LLIS Ready condition stays True, so the
       # settle-wait above passes while the backend is broken (observed live
-      # on sandbox4739: served fine until the re-roll, connection-refused
-      # forever after). A delay cannot fix this — once the reloader dies the
-      # listener never returns on its own — so probe the listener and
-      # self-heal with a pod restart. http_code 000 means the connection
-      # failed; ANY other status proves the listener is alive (auth is
-      # enforced at the gateway, not in-pod).
+      # on sandbox4739: served fine until the re-roll, dead forever after).
+      # A delay cannot fix this — once the reloader dies the listener never
+      # returns on its own — so probe the listener and self-heal with a pod
+      # restart. http_code 000 means the connection failed; ANY other status
+      # proves the listener is alive (auth is enforced at the gateway, not
+      # in-pod).
+      #
+      # Port: derive it from the pod spec — this stack serves on 8000 (NOT
+      # the generic kserve 8080; probing 8080 false-positives on every
+      # healthy pod and killed a healthy run on sandbox4358). The server is
+      # HTTPS-only (plain http returns 000).
       ansible.builtin.shell: >-
-        oc exec -n {{ project_name }} -c main $(oc get pods -n {{ project_name }}
+        MODEL_POD=$(oc get pods -n {{ project_name }}
         -l app.kubernetes.io/component=llminferenceservice-workload
-        -o jsonpath='{.items[0].metadata.name}') --
-        curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://localhost:8080/v1/models
+        -o jsonpath='{.items[0].metadata.name}') &&
+        MODEL_PORT=$(oc get pod "$MODEL_POD" -n {{ project_name }}
+        -o jsonpath='{.spec.containers[?(@.name=="main")].ports[0].containerPort}') &&
+        oc exec -n {{ project_name }} -c main "$MODEL_POD" --
+        curl -sk -o /dev/null -w '%{http_code}' --max-time 5
+        https://localhost:"$MODEL_PORT"/v1/models
       register: m3_listener
       changed_when: false
       failed_when: false
@@ -993,10 +1002,14 @@
     - name: "M3 | Re-VERIFY the listener after the self-heal"
       when: (m3_listener.stdout | default('000') | trim) == '000'
       ansible.builtin.shell: >-
-        oc exec -n {{ project_name }} -c main $(oc get pods -n {{ project_name }}
+        MODEL_POD=$(oc get pods -n {{ project_name }}
         -l app.kubernetes.io/component=llminferenceservice-workload
-        -o jsonpath='{.items[0].metadata.name}') --
-        curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://localhost:8080/v1/models
+        -o jsonpath='{.items[0].metadata.name}') &&
+        MODEL_PORT=$(oc get pod "$MODEL_POD" -n {{ project_name }}
+        -o jsonpath='{.spec.containers[?(@.name=="main")].ports[0].containerPort}') &&
+        oc exec -n {{ project_name }} -c main "$MODEL_POD" --
+        curl -sk -o /dev/null -w '%{http_code}' --max-time 5
+        https://localhost:"$MODEL_PORT"/v1/models
       register: m3_listener_after
       until: (m3_listener_after.stdout | default('000') | trim) != '000'
       retries: 40
