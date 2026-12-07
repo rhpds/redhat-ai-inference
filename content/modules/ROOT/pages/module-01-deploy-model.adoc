@@ -198,7 +198,7 @@ server pod can schedule on the GPU node.
 .. Keep the *Replica count* at `1`.
 .. Click *Next*.
 
-image::101-wizard-deployment.png[Model deployment step with the GPU serving hardware profile and the accelerator configuration,link=self,window=blank,width=700]
+image::101-wizard-deployment-updated.png[Model deployment step with the GPU serving hardware profile and the accelerator configuration,link=self,window=blank,width=700]
 
 . In the *Advanced settings* step:
 .. Optional: select *Add as AI asset endpoint* (tech preview) to publish
