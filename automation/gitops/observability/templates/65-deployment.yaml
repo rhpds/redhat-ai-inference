@@ -6,7 +6,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-options: ServerSideApply=true
   labels:
-    app.kubernetes.io/instance: odh-observability
+    app.kubernetes.io/instance: rhai-observability
   name: odh-observability
   namespace: redhat-ods-applications
 spec:
