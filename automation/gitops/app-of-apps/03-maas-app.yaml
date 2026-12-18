@@ -34,3 +34,15 @@ spec:
       kind: ConfigMap
       jsonPointers:
         - /data
+    # The RHOAI operator writes spec.eval.lmeval.permitCodeExecution/permitOnline
+    # as booleans (false) on the DSC-generated TrustyAI CR, but the v1alpha1 CRD
+    # declares them as a string enum (allow/deny). The type mismatch makes
+    # ArgoCD's structured-merge diff fail for the whole app (ComparisonError ->
+    # sync Unknown, auto-sync wedged after 5 retries). Ignore both fields —
+    # they are operator-generated, not in Git. Revisit when the operator
+    # writes schema-valid "allow"/"deny" strings.
+    - group: components.platform.opendatahub.io
+      kind: TrustyAI
+      jsonPointers:
+        - /spec/eval/lmeval/permitCodeExecution
+        - /spec/eval/lmeval/permitOnline
