@@ -11,7 +11,7 @@ spec:
   project: default
   source:
     repoURL: https://github.com/rhpds/redhat-ai-inference.git
-    targetRevision: main
+    targetRevision: rhoai-3.6-ga
     path: automation/gitops/operator-configs
   destination:
     server: https://kubernetes.default.svc
