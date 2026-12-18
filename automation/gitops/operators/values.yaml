@@ -15,5 +15,5 @@ catalog:
   #image: quay.io/rhoai/rhoai-fbc-fragment:rhoai-3.6@sha256:92293049092e9ace445dd94713498eeec5c6513584c43892d6aba7c4d817a8a3 # 3.6-ea2
   # defaults for rhoai-3.6-ea2
   enabled: false
-  channel: beta
+  channel: stable-3.x
   source: redhat-operators
