@@ -170,7 +170,8 @@ evalhub eval run \
   -b arc_easy -b truthfulqa_mc1 \
   --model-auth-secret model-auth \
   --param num_examples=10 \
-  --param tokenizer=openai/gpt-oss-20b
+  --param tokenizer=openai/gpt-oss-20b \
+  --experiment gpt-oss-20b-baseline
 ----
 
 The server accepts the job and returns a job ID, and logs the run to an
@@ -228,11 +229,11 @@ The OpenShift AI dashboard drives the same EvalHub service through the
 === Start an evaluation run
 
 . In the OpenShift AI dashboard, click *Develop & train → Evaluations*. The
-page lists the evaluation runs for the selected project.
+page lists the evaluation runs for the selected project on the *runs* tab.
 +
 image::201-evaluations-page.png[The Evaluations page listing evaluation runs with name, status, benchmarks evaluated, model, date and result,link=self,window=blank,width=700]
 
-. Click *Start evaluation run*, select *Benchmark*, and pick `arc_easy` from
+. Click *Benchmark collections* tab, *Browse all benchmarks → Explore* and search and pick the `arc_easy` benchmark from
 the benchmark catalog (245 benchmarks across 12 categories — filter by name
 or category to find one).
 
