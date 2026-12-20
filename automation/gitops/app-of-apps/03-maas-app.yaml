@@ -46,3 +46,15 @@ spec:
       jsonPointers:
         - /spec/eval/lmeval/permitCodeExecution
         - /spec/eval/lmeval/permitOnline
+    # The MaaS tenant reconciler enriches the TelemetryPolicy with
+    # tenant_name/tenant_namespace labels when telemetry is enabled (operator-
+    # generated, not in Git — it documents them as canonical labels it owns).
+    # Argo's SSA leaves them alone, but without this ignore the app shows
+    # OutOfSync permanently on maas-telemetry.
+    - group: extensions.kuadrant.io
+      kind: TelemetryPolicy
+      name: maas-telemetry
+      namespace: openshift-ingress
+      jsonPointers:
+        - /spec/metrics/default/labels/tenant_name
+        - /spec/metrics/default/labels/tenant_namespace
