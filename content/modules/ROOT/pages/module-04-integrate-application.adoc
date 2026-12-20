@@ -35,8 +35,6 @@ By the end of this module you will be able to:
 
 == Exercise 1: Review the sample application
 
-.3 minutes
-
 The lab workspace ships with a sample application: `maas-chat-client`, a
 minimal chat client that sends OpenAI-compatible Chat Completions requests to
 the MaaS endpoint and prints the model's responses. The point of this module
@@ -47,9 +45,9 @@ is the integration pattern, not the application logic.
 You review and run the application from OpenShift Dev Spaces — the cloud IDE
 running on your cluster:
 
-. From the OpenShift console, click the Application Launcher (waffle menu in
-the masthead) and select *Red Hat OpenShift Dev Spaces*, logging in with the
-same lab credentials if prompted.
+. Use the provided showroom **DevSpaces** tab to login. If going from the OpenShift console, 
+click the Application Launcher (waffle menu in the masthead) and select *Red Hat OpenShift Dev Spaces*,
+ logging in with the same lab credentials if prompted.
 . On the Dev Spaces dashboard, click *Create Workspace*. The workshop's
 prepared *Module 4: MaaS Chat Client* sample appears in the sample list —
 click it.
@@ -230,8 +228,6 @@ if __name__ == "__main__":
 
 == Exercise 2: Configure the application
 
-.7 minutes
-
 Now that you have reviewed the application and its configuration surface,
 you will wire in your endpoint URL and API key.
 
@@ -355,8 +351,6 @@ Exercise 3, even though both consume the same endpoint and the same API key.
 
 == Exercise 3: Deploy the application
 
-.5 minutes
-
 With configuration in place, deploy the client to the OpenShift cluster. The
 pod runs in your lab project (`lab-user-dev`) alongside your model and reaches
 the MaaS endpoint over the cluster network — the endpoint you verified in
@@ -453,8 +447,6 @@ the property this module demonstrates.
 image::404-deployment-running.png[Running chat client deployment with a ready pod,link=self,window=blank,width=700]
 
 == Exercise 4: Send requests and observe responses
-
-.5 minutes
 
 The integration is live. Exercise it from three surfaces and watch the same
 inference flow through each: the chat client in your workspace, the deployed
