@@ -81,7 +81,7 @@ this module:
 * Resource utilization (CPU, memory, GPU)
 
 MaaS usage analytics — the subscription-level token accounting this module
-focuses on in Exercise 2 — live on this same *Dashboard* tab, the default
+focuses on in Exercise 2 — live on this same *Metrics* tab, the default
 observability view in RHOAI 3.6; the second tab, *Infrastructure*, shows node
 and infrastructure metrics. (The dashboard also supports a Models tab in full
 deployments; your lab user has permissions to see the Dashboard and
@@ -90,7 +90,7 @@ Infrastructure tabs only.)
 [NOTE]
 ====
 RHOAI 3.6 renamed and reorganized the observability tabs: the former
-*Cluster* and *Usage* tabs are now *Dashboard* and *Infrastructure*.
+*Cluster* and *Usage* tabs are now *Metrics* and *Infrastructure*.
 ====
 
 // The former 603-usage-dashboard.png wrong capture (Infrastructure tab) was removed — the usage analytics with the Token Consumption by User table are shown in 604-token-consumption-table.png and 606-usage-filtered.png.
