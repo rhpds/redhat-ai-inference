@@ -64,7 +64,8 @@ image::402-workspace-ide-open.png[Workspace IDE open with the lab repository pre
 [NOTE]
 ====
 If your workspace shows a warning that it failed to start, it was idled to
-free resources — clicking *Open* again restarts it.
+free resources — clicking *Open* again restarts it. It may take a few minutes to pull
+the images and start the workspace.
 ====
 
 From the file explorer, open the `maas-chat-client` directory in the cloned
@@ -238,8 +239,12 @@ deployment in Exercise 3. Configuration is the only integration work.
 
 === Configure the application
 
-In the Dev Spaces terminal, set the endpoint URL and API key you recorded in
-Module 3. Replace the placeholders with your values:
+Open the Dev Spaces terminal using the IDE top left navigation, select *Terminal  → New Terminal*,
+ set the endpoint URL and API key you recorded in Module 3.
+
+image::407-workspace-ide-terminal.png[Workspace IDE open with the lab repository pre-cloned,link=self,window=blank,width=700]
+
+Replace the placeholders with your values:
 
 [source,role="execute",subs="specialcharacters,attributes"]
 ----
@@ -472,7 +477,7 @@ assistant> Model-as-a-Service is a cloud-based solution offering pre-trained mac
 ----
 
 Every exchange is a Chat Completions request against the MaaS endpoint, and
-every response reports its token usage. Type `quit` to exit.
+every response reports its token usage. Type `quit` or `CTRL-c` to exit.
 
 image::405-chat-client-response.png[Chat client terminal session showing a model response with token usage,link=self,window=blank,width=700]
 
