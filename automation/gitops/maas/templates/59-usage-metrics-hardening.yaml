@@ -1,0 +1,153 @@
+---
+# Drift-healer for the MaaS legacy Usage dashboard enablement
+# (57-maas-usage-telemetry.yaml + 58-perses-editor-rbac.yaml).
+#
+# Two of the objects in the enablement chain are owned by RHOAI operators
+# that regenerate them and would silently undo the lab's fields:
+#
+# - the data-science-collector OpenTelemetryCollector CR: the odh-observability
+#   module rebuilds spec.targetAllocator.prometheusCR.secretNamespaces from its
+#   own managed-namespace set, which does not include kuadrant-system — without
+#   it the TargetAllocator cannot provision the limitador-metrics
+#   ServiceMonitor targets (the Limitador service lives in kuadrant-system) and
+#   the usage metrics never reach the RHOAI metrics stack. The module's list
+#   also grows when new tenant namespaces appear, so this job APPENDS
+#   kuadrant-system to whatever is currently set instead of overwriting it.
+# - the dashboard-3-maas-usage-admin PersesDashboard CR: the maas-controller
+#   re-applies the whole dashboard on every Config/MaasTenantConfig reconcile,
+#   wiping the `namespace` dashboard variable its own datasource template
+#   (${namespace:queryparam}) requires — without it every panel queries
+#   namespace="${namespace:queryparam}", which matches nothing, and the tab
+#   shows zeros.
+#
+# A CronJob (not a sync hook) because the operators reconcile on their own
+# schedule, independent of ArgoCD syncs: worst case the dashboard shows zeros
+# for <10 minutes after a wiping reconcile, then this job restores it. Every
+# step is idempotent. The dashboard patch (PATCH -> UPDATE) also crosses the
+# COO authorize-cr-writes admission gate, hence the
+# authorization.observability.openshift.io rule below.
+#
+# Revert path: delete this CronJob (and the Role/RoleBinding) — the operators
+# then own their objects undisturbed.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: maas-usage-hardening
+  namespace: redhat-ods-applications
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: maas-usage-hardening
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+rules:
+  - apiGroups: ["opentelemetry.io"]
+    resources: ["opentelemetrycollectors"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["perses.dev"]
+    resources: ["persesdashboards"]
+    verbs: ["get", "patch"]
+  # COO authorize-cr-writes admission gate — see 58-perses-editor-rbac.yaml
+  - apiGroups: ["authorization.observability.openshift.io"]
+    resources: ["persesdashboards"]
+    verbs: ["create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: maas-usage-hardening
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: maas-usage-hardening
+subjects:
+  - kind: ServiceAccount
+    name: maas-usage-hardening
+    namespace: redhat-ods-applications
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: maas-usage-hardening
+  namespace: redhat-ods-applications
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: maas-usage-hardening
+        spec:
+          restartPolicy: Never
+          serviceAccountName: maas-usage-hardening
+          containers:
+            - name: harden
+              image: registry.redhat.io/openshift4/ose-cli-rhel9:latest
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -euo pipefail
+                  MON=redhat-ods-monitoring
+
+                  # 0) MaaS Config + tenant telemetry flags (operator-revert
+                  #    insurance for 57-maas-usage-telemetry.yaml)
+                  oc patch configs.maas.opendatahub.io default --type=merge \
+                    -p '{"spec":{"usageMetricsDashboard":true}}' >/dev/null
+                  oc patch maastenantconfigs.maas.opendatahub.io default-tenant \
+                    -n models-as-a-service --type=merge \
+                    -p '{"spec":{"telemetry":{"enabled":true,"metrics":{"captureOrganization":true,"captureUser":false,"captureGroup":false,"captureModelUsage":true}}}}' >/dev/null
+                  echo "config + tenant telemetry flags asserted"
+
+                  # 1) TargetAllocator secretNamespaces: append kuadrant-system
+                  #    if absent, preserving the module-managed entries
+                  LIST=$(oc get opentelemetrycollector data-science-collector -n $MON \
+                    -o jsonpath='{.spec.targetAllocator.prometheusCR.secretNamespaces[*]}' 2>/dev/null || true)
+                  if [ -z "$LIST" ]; then
+                    echo "collector CR or secretNamespaces not found yet; skipping"
+                  elif printf '%s' "$LIST" | tr ' ' '\n' | grep -qx "kuadrant-system"; then
+                    echo "collector secretNamespaces already contains kuadrant-system"
+                  else
+                    NEW=$(printf '%s\nkuadrant-system\n' "$LIST" | tr ' ' '\n' \
+                      | awk 'NF' | sort -u | paste -sd, - | sed 's/[^,]\+/"&"/g')
+                    oc patch opentelemetrycollector data-science-collector -n $MON --type=merge \
+                      -p "{\"spec\":{\"targetAllocator\":{\"prometheusCR\":{\"secretNamespaces\":[${NEW}]}}}}"
+                    echo "collector secretNamespaces: appended kuadrant-system"
+                  fi
+
+                  # 2) usage dashboard: add the namespace variable the
+                  #    datasource template (${namespace:queryparam}) needs
+                  DASH=persesdashboard/dashboard-3-maas-usage-admin
+                  if ! oc get $DASH -n $MON >/dev/null 2>&1; then
+                    echo "usage dashboard not created yet; skipping"
+                  elif oc get $DASH -n $MON \
+                       -o jsonpath='{.spec.config.variables[?(@.spec.name=="namespace")].spec.name}' \
+                       | grep -q namespace; then
+                    echo "dashboard namespace variable already present"
+                  else
+                    oc patch $DASH -n $MON --type=json \
+                      -p '[{"op":"add","path":"/spec/config/variables/0","value":{"kind":"ListVariable","spec":{"allowAllValue":false,"allowMultiple":false,"defaultValue":"kuadrant-system","display":{"hidden":false,"name":"Namespace"},"name":"namespace","plugin":{"kind":"StaticListVariable","spec":{"values":[{"label":"kuadrant-system","value":"kuadrant-system"}]}}}}}]'
+                    echo "dashboard namespace variable added"
+                  fi

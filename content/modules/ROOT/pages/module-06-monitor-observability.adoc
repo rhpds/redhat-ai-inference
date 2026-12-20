@@ -81,23 +81,23 @@ this module:
 * Resource utilization (CPU, memory, GPU)
 
 MaaS usage analytics — the subscription-level token accounting this module
-focuses on in Exercise 2 — live on this same *Metrics* tab, the default
-observability view in RHOAI 3.6; the second tab, *Infrastructure*, shows node
-and infrastructure metrics. (The dashboard also supports a Models tab in full
-deployments; your lab user has permissions to see the Dashboard and
-Infrastructure tabs only.)
+focuses on in Exercise 2 — live on the *Usage (legacy)* tab: the
+Prometheus-based usage dashboard carried over from RHOAI 3.5, which the lab
+platform enables for you out of the box.
 
 [NOTE]
 ====
-RHOAI 3.6 renamed and reorganized the observability tabs: the former
-*Cluster* and *Usage* tabs are now *Metrics* and *Infrastructure*.
+RHOAI 3.6 also ships newer *log-based* usage dashboards: the *Usage* and
+*My Usage* tabs. They are backed by the Loki usage-logs pipeline, which this
+lab does not deploy, so those two tabs show no data in this workshop — the
+*Usage (legacy)* tab is the one that works.
 ====
 
 // The former 603-usage-dashboard.png wrong capture (Infrastructure tab) was removed — the usage analytics with the Token Consumption by User table are shown in 604-token-consumption-table.png and 606-usage-filtered.png.
 
 [IMPORTANT]
 ====
-The usage analytics on the Dashboard tab show aggregated data from all users
+The usage analytics on the *Usage (legacy)* tab show aggregated data from all users
 on the shared workshop cluster — you will see other participants' usage too,
 assuming they have completed earlier modules. This demonstrates multi-tenant
 observability: in production you would scope visibility with role-based
@@ -118,7 +118,7 @@ interval.
 Now that you have located the observability dashboard, you will review the
 model serving metrics it reports.
 
-The Dashboard tab reports five overview metrics for the selected time
+The *Usage (legacy)* tab reports five overview metrics for the selected time
 period, plus a per-user token consumption table. For example, over a 6-hour
 window you might see roughly 844K total tokens, 57 requests, 3
 rate-limited, a 95% success rate, and 2 active users — your values depend on
@@ -151,7 +151,7 @@ rate-limited requests are excluded from the calculation.
 period.
 |===
 
-Under the overview cards, the *Token Consumption by User* table breaks usage
+Under the overview cards, the *Token Consumption* table breaks usage
 down per user, subscription, and model, with columns for tokens, requests,
 and rate-limited requests. Click a column header to sort by that column.
 

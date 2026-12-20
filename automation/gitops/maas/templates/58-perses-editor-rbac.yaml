@@ -1,0 +1,76 @@
+---
+# RBAC the legacy Usage dashboard needs that RHOAI 3.6 GA does not set up.
+#
+# 1 + 2. The Cluster Observability Operator gates writes to its observability
+#    CRs (PersesDashboards, PersesDatasources, ...) with the
+#    authorize-cr-writes.observability.openshift.io ValidatingAdmissionPolicy
+#    (the CVE-2026-133354 hardening): the REQUESTING service account must hold
+#    RBAC on the matching resource in the authorization.observability.
+#    openshift.io group IN THE TARGET NAMESPACE (redhat-ods-monitoring).
+#    When usageMetricsDashboard=true the maas-controller creates the usage
+#    dashboard (dashboard-3-maas-usage-admin) and updates its Perses
+#    datasources — and its ServiceAccount has neither permission out of the
+#    box, so its reconciles fail with 403 ("COO requires create/update
+#    permission on persesdashboards.authorization.observability.openshift.io")
+#    until these bindings land. The bound ClusterRoles are created by COO
+#    itself; on a fresh cluster they may not exist until COO reconciles, and
+#    ArgoCD's sync retry covers that gap.
+# 3. The usage panels are read through the namespace-enforcing metrics proxy,
+#    whose method-gate runs a per-namespace `pods get` SubjectAccessReview as
+#    the VIEWING user across every namespace the usage queries enumerate — and
+#    the usage metrics carry namespace=kuadrant-system (the Limitador pod's
+#    namespace). cluster-monitoring-view (52-cluster-monitoring-view-rbac.yaml
+#    in the observability chart) grants `namespaces get` + the monitoring API
+#    but NOT `pods get`, so on 3.6 every panel 403s for admins until this
+#    read-only grant lands. `view` is read-only across all namespaces (no
+#    secrets) — acceptable for the workshop admin group; production would
+#    scope it further.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: maas-controller-perses-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdashboard-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: maas-controller
+    namespace: redhat-ods-applications
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: maas-controller-perses-datasource-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdatasource-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: maas-controller
+    namespace: redhat-ods-applications
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhods-admins-view
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: rhods-admins
