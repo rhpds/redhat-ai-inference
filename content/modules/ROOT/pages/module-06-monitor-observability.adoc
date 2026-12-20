@@ -51,7 +51,7 @@ from the MaaS gateway components and the model server.
 
 . Open the OpenShift web console at link:{openshift_console_url}[{openshift_console_url}]
 and launch *Red Hat OpenShift AI* from the application menu, as in Module 1.
-. Select *Observe & monitor → Dashboard* from the left-side navigation menu.
+. Select *Observe & monitor → Metrics* from the left-side navigation menu.
 
 image::601-dashboards-nav.png[OpenShift AI left navigation with Observe & monitor and Dashboard selected,link=self,window=blank,width=700]
 
