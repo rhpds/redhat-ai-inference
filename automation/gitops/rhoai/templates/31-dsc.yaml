@@ -1,5 +1,5 @@
 ---
-apiVersion: datasciencecluster.opendatahub.io/v2
+apiVersion: datasciencecluster.opendatahub.io/v3
 kind: DataScienceCluster
 metadata:
   name: default-dsc
@@ -17,6 +17,9 @@ spec:
       managementState: Managed
       modelsAsAService:
         managementState: Managed
+    aiHub:
+      managementState: Managed
+      instancesNamespace: rhoai-model-registries
     dashboard:
       managementState: Managed
     feastoperator:
@@ -29,28 +32,12 @@ spec:
     kueue:
       defaultClusterQueueName: default
       defaultLocalQueueName: default
-      # Unmanaged is the SUPPORTED state with the Red Hat build of Kueue
-      # Operator (RHBoK): "Managed mode is not compatible with the Red Hat
-      # build of Kueue Operator. If both are installed, OpenShift AI stops
-      # reconciliation to avoid conflicts." (RHOAI 3.5 docs). RHBoK owns the
-      # Kueue lifecycle; this chart installs its subscription.
-      # autoCreateQueues: true = Operator-managed queues: the Operator creates
-      # a LocalQueue (defaultLocalQueueName) in EACH Kueue-managed namespace
-      # (every dashboard-created project) and skips the ClusterQueue because
-      # 45-kueue-clusterqueue.yaml already provides `default` with the GPU
-      # quota — so per-project queues scale to any number of users without
-      # per-project YAML. With autoCreateQueues false (self-managed) neither
-      # queue is created automatically and deployments sit Inadmissible
-      # "Queue default queue does not exist".
       autoCreateQueues: true
       managementState: Unmanaged
     llamastackoperator:
       managementState: Removed
     mlflowoperator:
       managementState: Managed
-    modelregistry:
-      managementState: Managed
-      registriesNamespace: rhoai-model-registries
     ogx:
       managementState: Managed
     ray:
@@ -59,11 +46,8 @@ spec:
       managementState: Removed
     trainer:
       managementState: Managed
-    trainingoperator:
-      managementState: Removed
     trustyai:
       managementState: Managed
     workbenches:
       managementState: Managed
       workbenchNamespace: rhods-notebooks
-

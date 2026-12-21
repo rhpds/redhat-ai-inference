@@ -328,7 +328,7 @@
         # makes k8s_info fail with api_found=false and this poll never sees
         # the cluster converge. v2 matches the gitops chart's 31-dsc.yaml;
         # move to v3 when that manifest does.
-        api_version: datasciencecluster.opendatahub.io/v2
+        api_version: datasciencecluster.opendatahub.io/v3
         kind: DataScienceCluster
       register: dsc
       until: >-

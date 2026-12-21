@@ -72,7 +72,7 @@
         # resource with apiVersion datasciencecluster.opendatahub.io/v1")
         # even when the DSC exists and is Ready. Move to v3 when the chart's
         # DataScienceCluster manifest does.
-        api_version: datasciencecluster.opendatahub.io/v2
+        api_version: datasciencecluster.opendatahub.io/v3
         kind: DataScienceCluster
       register: dsc
       failed_when: >-
