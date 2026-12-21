@@ -22,8 +22,9 @@ spec:
       instancesNamespace: rhoai-model-registries
     dashboard:
       managementState: Managed
-    feastoperator:
-      managementState: Managed
+    data:
+      featureStore:
+        managementState: Managed
     kserve:
       managementState: Managed
       nim:
@@ -34,8 +35,6 @@ spec:
       defaultLocalQueueName: default
       autoCreateQueues: true
       managementState: Unmanaged
-    llamastackoperator:
-      managementState: Removed
     mlflowoperator:
       managementState: Managed
     ogx:
