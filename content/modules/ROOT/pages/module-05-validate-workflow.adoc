@@ -32,8 +32,6 @@ By the end of this module you will be able to:
 
 == Exercise 1: Trace a request through the serving chain
 
-.5 minutes
-
 The path every successful inference follows:
 
 ----
@@ -100,12 +98,10 @@ oc logs -n {project_namespace} ${MODEL_POD} --tail=20
 Expected output (representative — exact wording varies by vLLM version):
 
 ----
-INFO 10-24 09:14:57 [async_llm.py:258] Added request chatcmpl-<id>.
-INFO 10-24 09:14:58 [logger.py:39] Finished request chatcmpl-<id>.
 INFO:     10.129.4.27:41234 - "POST /v1/chat/completions HTTP/1.1" 200 OK
 ----
 
-The `Added request` and `Finished request` lines confirm the model server received the request and the model processed it.
+The `200 OK` lines confirm the model server received the request and the model processed it.
 
 image::504-model-server-logs.png[Model server logs showing the request received and processed,link=self,window=blank,width=700]
 
@@ -121,8 +117,6 @@ export MAAS_API_KEY="{maas_api_key}"
 ====
 
 == Exercise 2: Verify each component
-
-.5 minutes
 
 Now that you have traced one request through every layer, you will verify
 each component's health.
@@ -244,8 +238,6 @@ The MaaS gateway also exposes Envoy telemetry metrics — the surface Module 6 c
 
 == Exercise 3: Troubleshoot a simulated failure
 
-.5 minutes
-
 Now that you know what healthy looks like at every layer, you will
 introduce — and fix — a simulated failure.
 
@@ -333,8 +325,6 @@ Revert verified: the revoked key is gone, the new key is active, and the applica
 ====
 
 == Exercise 4: Confirm end-to-end reliability
-
-.5 minutes
 
 After restoring from the failure, prove the serving chain is back to its baseline.
 

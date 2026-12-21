@@ -9,6 +9,19 @@ metadata:
     - resources-finalizer.argocd.argoproj.io
 spec:
   project: default
+  # The odh-observability Deployment comes from the RHOAI operator's Helm chart,
+  # which stamps app.kubernetes.io/instance: odh-observability on it. Under label
+  # tracking (GitOps 1.18 default) ArgoCD misreads that as a second Application
+  # (SharedResourceWarning + permanent OutOfSync on this app). Ignore the label
+  # diff; drop this (and 65-deployment.yaml) once RHOAI carries upstream
+  # odh-observability PR #130.
+  # https://github.com/argoproj/argo-cd/issues/6728
+  ignoreDifferences:
+  - group: apps
+    kind: Deployment
+    name: odh-observability
+    jsonPointers:
+    - /metadata/labels/app.kubernetes.io~1instance
   source:
     repoURL: https://github.com/rhpds/redhat-ai-inference.git
     targetRevision: main

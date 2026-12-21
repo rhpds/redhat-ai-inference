@@ -34,3 +34,34 @@ spec:
       kind: ConfigMap
       jsonPointers:
         - /data
+    # The RHOAI operator writes spec.eval.lmeval.permitCodeExecution/permitOnline
+    # as booleans (false) on the DSC-generated TrustyAI CR, but the v1alpha1 CRD
+    # declares them as a string enum (allow/deny). The type mismatch makes
+    # ArgoCD's structured-merge diff fail for the whole app (ComparisonError ->
+    # sync Unknown, auto-sync wedged after 5 retries). Ignore both fields —
+    # they are operator-generated, not in Git. Revisit when the operator
+    # writes schema-valid "allow"/"deny" strings.
+    - group: components.platform.opendatahub.io
+      kind: TrustyAI
+      jsonPointers:
+        - /spec/eval/lmeval/permitCodeExecution
+        - /spec/eval/lmeval/permitOnline
+    # The MaaS tenant reconciler enriches the TelemetryPolicy with
+    # tenant_name/tenant_namespace labels when telemetry is enabled (operator-
+    # generated, not in Git — it documents them as canonical labels it owns).
+    # Argo's SSA leaves them alone, but without this ignore the app shows
+    # OutOfSync permanently on maas-telemetry.
+    - group: extensions.kuadrant.io
+      kind: TelemetryPolicy
+      name: maas-telemetry
+      namespace: openshift-ingress
+      jsonPointers:
+        # the Kuadrant TelemetryPolicy controller re-formats the CEL label
+        # expressions (e.g. `X: ""` -> `X : ""`) on every reconcile, and the
+        # MaaS tenant reconciler adds tenant labels — the label map is
+        # reconciler-owned; edit label expressions via the reconcilers, not Git
+        - /spec/metrics/default/labels
+        # the reconciler stamps the same tenant identity as metadata labels
+        # (~1 = JSON-pointer escape for "/")
+        - /metadata/labels/maas.opendatahub.io~1tenant-name
+        - /metadata/labels/maas.opendatahub.io~1tenant-namespace

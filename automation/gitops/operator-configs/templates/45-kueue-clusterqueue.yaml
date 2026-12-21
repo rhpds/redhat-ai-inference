@@ -52,11 +52,11 @@ spec:
         - name: default-flavor
           resources:
             - name: cpu
-              nominalQuota: 64
+              nominalQuota: "64"
             - name: memory
               nominalQuota: "256Gi"
             - name: nvidia.com/gpu
-              nominalQuota: 1
+              nominalQuota: "1"
 # NOTE: no ResourceFlavor here. The RHOAI operator's kueue queue management
 # (autoCreateQueues: true, 31-dsc.yaml) actively strips ResourceFlavor specs
 # back to empty within seconds, so taints cannot be delivered through a

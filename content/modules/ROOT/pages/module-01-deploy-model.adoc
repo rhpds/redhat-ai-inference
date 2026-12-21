@@ -40,10 +40,9 @@ OpenShift AI, with an NVIDIA L4 24 GB GPU worker node reserved for your
 model server. No models are pre-deployed — you build the full serving
 lifecycle from scratch.
 
-. Open the OpenShift web console at link:{openshift_console_url}[{openshift_console_url}]
-and log in with your lab credentials.
-. Open the application navigation menu in the web console and select
-*Red Hat OpenShift AI*. The OpenShift AI dashboard opens.
+. Use the provided showroom *OpenShift AI* tab to login with your lab credentials.
+. If going from the OpenShift web console at link:{openshift_console_url}[{openshift_console_url}] 
+ open the application navigation menu in the web console and select *Red Hat OpenShift AI*.
 . Explore the dashboard. The left navigation pane gives you access to
 *Projects*, *Deployments*, and the *Gen AI Studio* section (AI asset
 endpoints and API keys) that later modules use.

@@ -1,0 +1,53 @@
+---
+# MaaS legacy Usage dashboard enablement — the Prometheus-based "Usage
+# (legacy)" tab in the 3.6 observability console (the 3.5-era metrics-based
+# usage dashboard, carried forward).
+#
+# The MaaS operator creates both CRs itself with defaults; these SSA partials
+# add ONLY the fields this lab needs and leave the rest operator-owned (same
+# pattern as the TrustyAI patch in 50-evalhub.yaml).
+#
+# - Config/default: usageMetricsDashboard=true makes the maas-controller
+#   create the legacy Perses usage dashboard (dashboard-3-maas-usage-admin)
+#   and its Prometheus datasources. The newer 3.6 log-based usage dashboards
+#   ("Usage" / "My Usage" tabs) need the Loki usage-logs pipeline (DSCI
+#   spec.monitoring.usageLogs + a LokiStack), which this lab does not deploy
+#   — usageLogging stays at its operator default (false) and those two tabs
+#   stay empty by design.
+# - MaasTenantConfig/default-tenant: tenant telemetry feeds the dashboard.
+#   enabled=true makes the tenant reconciler enforce the TelemetryPolicy
+#   (maas-telemetry, 55-telemetrypolicy.yaml) and Istio Telemetry
+#   (latency-per-subscription); the metrics.* capture flags control the
+#   identity labels on the Limitador counters. captureUser/captureGroup stay
+#   false (Prometheus cardinality — keep the production-safe defaults even on
+#   the workshop cluster).
+#
+# Drift note: a periodic CronJob (59-usage-metrics-hardening.yaml) re-asserts
+# both patches in case an operator reconcile regenerates either CR without
+# them.
+apiVersion: maas.opendatahub.io/v1alpha1
+kind: Config
+metadata:
+  name: default
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true,ServerSideApply=true
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  usageMetricsDashboard: true
+---
+apiVersion: maas.opendatahub.io/v1alpha1
+kind: MaasTenantConfig
+metadata:
+  name: default-tenant
+  namespace: models-as-a-service
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true,ServerSideApply=true
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  telemetry:
+    enabled: true
+    metrics:
+      captureOrganization: true
+      captureUser: false
+      captureGroup: false
+      captureModelUsage: true
