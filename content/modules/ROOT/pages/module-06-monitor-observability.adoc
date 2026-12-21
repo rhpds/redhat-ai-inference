@@ -338,7 +338,6 @@ oc get pods
 ----
 NAME                                               READY   STATUS    RESTARTS   AGE
 redhataigpt-oss-20b-essential-kserve-78ccb7d7bf-m8bzp  1/1     Running   0          55m
-redhataigpt-oss-20b-essential-kserve-78ccb7d7bf-t4mzn  1/1     Running   0          50m
 ----
 
 [NOTE]
