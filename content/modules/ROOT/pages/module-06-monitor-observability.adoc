@@ -259,7 +259,7 @@ MaaS gateway and counts the outcomes:
 
 [source,bash,role="execute"]
 ----
-wget https://raw.githubusercontent.com/rhpds/redhat-ai-inference/rhoai-3.6-ga/content/modules/ROOT/assets/files/bench.js
+wget https://raw.githubusercontent.com/rhpds/redhat-ai-inference/main/content/modules/ROOT/assets/files/bench.js
 ----
 
 Set the MaaS values as environment variables (reuse the terminal session from
