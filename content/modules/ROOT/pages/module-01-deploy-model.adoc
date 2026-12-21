@@ -189,6 +189,7 @@ image::101-wizard-model-details.png[Model details step with the model location i
 (`RedHatAI/gpt-oss-20b-essential`). The wizard derives the deployment name
 from the model in the catalog and fits it to Kubernetes naming rules.
 .. In the *Description* field, enter a short description of the deployment.
+.. Leave the *Deployment method* at *LLM Inference Service*.
 .. Select the *GPU serving (NVIDIA GPU)* hardware profile - it may be selected automatically. The profile
 provides the CPU, memory, and GPU resource baseline for the deployment.
 .. From the *Accelerator configuration* list, select *vLLM NVIDIA GPU Single
@@ -200,11 +201,8 @@ server pod can schedule on the GPU node.
 image::101-wizard-deployment-updated.png[Model deployment step with the GPU serving hardware profile and the accelerator configuration,link=self,window=blank,width=700]
 
 . In the *Advanced settings* step:
-.. Optional: select *Add as AI asset endpoint* (tech preview) to publish
-the model's endpoint on the *AI asset endpoints* page and make it testable
-in the Playground.
-.. Leave *Publish as MaaS* cleared — publishing the model through the MaaS
-gateway is covered in Module 3.
+.. Leave *Users* as *Project members*.
+.. Leave *Availability* checkbox *GenAI Studio* checked.
 .. Keep *Token authentication* enabled and enter `model-tester` in the
 *Service account name* field. The actual tokens are created and displayed
 when the model server is configured; you use the generated token in
