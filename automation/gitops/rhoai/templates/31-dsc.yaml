@@ -21,7 +21,8 @@ spec:
       managementState: Managed
       instancesNamespace: rhoai-model-registries
     dashboard:
-      managementState: Managed
+      standard:
+        managementState: Managed
     data:
       featureStore:
         managementState: Managed
