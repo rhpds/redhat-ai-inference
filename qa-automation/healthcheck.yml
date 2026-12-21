@@ -66,7 +66,13 @@
     # reporting Ready — accept either the phase or the Ready condition.
     - name: OpenShift AI DataScienceCluster exists and is Ready
       kubernetes.core.k8s_info:
-        api_version: datasciencecluster.opendatahub.io/v1
+        # RHOAI 3.6 dropped v1 from the DSC CRD — it serves v2 (used by the
+        # gitops chart's 31-dsc.yaml) and v3 (storage). Querying v1 makes
+        # k8s_info fail with api_found=false ("Failed to find API for
+        # resource with apiVersion datasciencecluster.opendatahub.io/v1")
+        # even when the DSC exists and is Ready. Move to v3 when the chart's
+        # DataScienceCluster manifest does.
+        api_version: datasciencecluster.opendatahub.io/v2
         kind: DataScienceCluster
       register: dsc
       failed_when: >-
@@ -77,6 +83,44 @@
           | selectattr('type', 'eq', 'Ready') | selectattr('status', 'eq', 'True')
           | list | length > 0
         )
+
+    # -- Check 2b: OpenTelemetry collector (webhook cert-manager race) ---------
+    # RHOAI 3.6's observability module deploys the data-science-collector
+    # OpenTelemetryCollector. Its creation is denied by the otel operator's
+    # admission webhook when the webhook cached a negative cert-manager
+    # availability check at startup — which happens when the operator starts
+    # during the cert-manager OLM upgrade window (observed live: cert-manager
+    # webhook serving since 07:44, otel webhook started 07:57 during the
+    # cert-manager v1.20->v1.21 CSV roll, denied every collector create with
+    # "mTLS is enabled with useCertManager but cert-manager is not available").
+    # The odh-observability Monitoring reconcile then fails, AIPipelines stays
+    # blocked on monitoring readiness, and the DSC never reaches Ready.
+    # Same "checked once at startup" class as the Kuadrant dependency race
+    # below: restart the WEBHOOK pods, not a rollout restart.
+    - name: OpenTelemetry data-science-collector exists
+      kubernetes.core.k8s_info:
+        api_version: opentelemetry.io/v1beta1
+        kind: OpenTelemetryCollector
+        namespace: redhat-ods-monitoring
+        name: data-science-collector
+      register: otel_collector
+
+    - name: OTel collector not blocked by the webhook cert-manager race
+      ansible.builtin.assert:
+        that:
+          - otel_collector.resources | length > 0
+        fail_msg: >-
+          The data-science-collector OpenTelemetryCollector is missing. If
+          'oc logs -n redhat-ods-applications deploy/odh-observability' shows
+          "cert-manager is not available", the otel operator's admission
+          webhook cached a negative cert-manager availability check at
+          startup (it started during the cert-manager OLM upgrade window).
+          Remediate with 'oc delete pod -n redhat-ods-operator
+          -l app.kubernetes.io/name=opentelemetry-operator-webhook' — delete
+          the WEBHOOK PODS, not a rollout restart (OLM owns the Deployment) —
+          then delete the odh-observability pod to reset its reconcile
+          backoff. The collector is created within ~2 min and the DSC
+          converges on the next reconcile.
 
     # -- Check 3: GPU worker node --------------------------------------------
     # Module 1 schedules the model server on the NVIDIA L4 24 GB GPU node
