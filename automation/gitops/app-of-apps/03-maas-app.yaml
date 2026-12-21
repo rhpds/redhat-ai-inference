@@ -56,5 +56,10 @@ spec:
       name: maas-telemetry
       namespace: openshift-ingress
       jsonPointers:
+        # spec labels the tenant reconciler adds when telemetry is enabled
         - /spec/metrics/default/labels/tenant_name
         - /spec/metrics/default/labels/tenant_namespace
+        # the reconciler stamps the same tenant identity as metadata labels
+        # (~1 = JSON-pointer escape for "/")
+        - /metadata/labels/maas.opendatahub.io~1tenant-name
+        - /metadata/labels/maas.opendatahub.io~1tenant-namespace
