@@ -22,7 +22,7 @@ alerting thresholds.
 .Prerequisites
 Modules 1–5 complete — the end-to-end workflow is validated, the application
 is actively sending requests to the model service, and you still have the
-MaaS endpoint URL and premium-tier API key you recorded in Module 3.
+MaaS endpoint URL and the API keys you recorded in Module 3.
 
 .Duration
 20 minutes (5 min explore / 5 min monitor metrics / 5 min generate load /
@@ -235,10 +235,32 @@ its CSV export.
 
 The application has been sending requests since Module 4 — that traffic is
 your baseline. Now generate a measurable spike through the same MaaS endpoint
-the application uses.
+the application uses — enough volume to trip the token rate limit you
+configured in Module 3 and watch the platform respond.
 
-Use the premium-tier API key (1,000,000 tokens/min) you recorded in Module 3
-so the subscription limit does not throttle the load run.
+This run uses your regular API key (the free-tier subscription, 20,000
+tokens/min) — the burst is sized to exceed that window. This is also why you
+recorded the premium-tier key in Module 3: swap it in and the rate limiting
+disappears.
+
+Load generation uses k6, Grafana's open-source load testing tool. Install the
+static binary in your home directory — no administrator rights required:
+
+[source,bash,role="execute"]
+----
+K6_VERSION=2.1.0
+curl -sL "https://github.com/grafana/k6/releases/download/v${K6_VERSION}/k6-v${K6_VERSION}-linux-amd64.tar.gz" | tar -xzC /tmp
+install -m 0755 /tmp/k6-v${K6_VERSION}-linux-amd64/k6 ~/.local/bin/k6
+k6 version
+----
+
+Fetch the burst script — it drives concurrent chat completions through the
+MaaS gateway and counts the outcomes:
+
+[source,bash,role="execute"]
+----
+wget https://raw.githubusercontent.com/rhpds/redhat-ai-inference/rhoai-3.6-ga/content/modules/ROOT/assets/files/bench.js
+----
 
 Set the MaaS values as environment variables (reuse the terminal session from
 Module 3, or set them again), then export the model ID:
@@ -257,57 +279,47 @@ export MODEL_ID=$(curl -s "${MAAS_URL}/v1/models" \
 echo "MODEL_ID: ${MODEL_ID}"
 ----
 
-Send a burst of 30 requests, spaced half a second apart, and record the HTTP
-status and response time of each request:
+Launch the burst — 32 concurrent clients, 8 requests each, responses capped
+at 2,048 tokens:
 
 [source,bash,role="execute",subs="specialcharacters,attributes"]
 ----
-RESULTS=$(mktemp)
-PROMPT="In one sentence, why is observability critical for a production AI service?"
-
-PIDS=""
-
-for i in $(seq 1 30); do
-  (
-    # --max-time bounds each request: a stalled gateway connection must not
-    # hang the whole burst
-    curl -s --connect-timeout 5 --max-time 30 -o /dev/null -w "%{http_code} %{time_total}\n" \
-      "${MAAS_URL}/v1/chat/completions" \
-      -H "Authorization: Bearer ${MAAS_API_KEY}" \
-      -H "Content-Type: application/json" \
-      -d "{\"model\":\"${MODEL_ID}\",\"messages\":[{\"role\":\"user\",\"content\":\"${PROMPT}\"}],\"max_tokens\":80}"
-  ) >> "${RESULTS}" &
-  PIDS="${PIDS} $!"
-  sleep 0.5
-done
-# wait only on this burst's PIDs — a bare `wait` also waits for unrelated
-# background jobs (port-forwards, earlier runs) still alive in this terminal
-wait ${PIDS}
-
-echo "Total requests    : $(wc -l < "${RESULTS}")"
-echo "HTTP 200 (ok)     : $(grep -c '^200 ' "${RESULTS}")"
-echo "HTTP 429 (limited): $(grep -c '^429 ' "${RESULTS}" || true)"
-echo "Slowest response  : $(awk '{print $2}' "${RESULTS}" | sort -rn | head -1)s"
-rm -f "${RESULTS}"
+k6 run bench.js \
+  -e OPENAI_API_KEY="$MAAS_API_KEY" \
+  -e OPENAI_BASE_URL="$MAAS_URL/v1" \
+  -e OPENAI_MODEL_NAME="$MODEL_ID" \
+  -e MAX_TOKENS=2048 \
+  -e REQUESTS_PER_VU=8
 ----
 
+The run takes a minute or two; your numbers depend on cluster load and how
+long the model's answers run:
+
+[source]
 ----
-Total requests    : 30
-HTTP 200 (ok)     : 30
-HTTP 429 (limited): 0
-Slowest response  : 4.213s
+        ✓ status is 200 or rate-limited
+
+    rate_limited_429...............: 47
+    tokens_consumed................: 38412
+
+    HTTP
+    http_req_duration..............: avg=1.9s   min=420ms med=1.4s  max=5.1s  p(90)=3.8s p(95)=4.4s
+    http_req_failed................: 36.72%  ✓ 47 / 128
+    http_reqs......................: 128
 ----
 
 [NOTE]
 ====
-The values above are examples — your numbers depend on cluster load, prompt
-length, and the model. HTTP 429 responses mean the subscription's token limit
-was hit during the burst — the rate limiting you configured in Module 3
-working as intended. For example, a 6-hour window might show 3 rate-limited
-requests out of 57.
+k6 counts every HTTP 429 as a *failed request* — that is the token rate limit
+you configured in Module 3 doing its job: the burst exceeded the free-tier
+subscription's 20,000 tokens/min window and the gateway answered 429 until
+the window reset. The `rate_limited_429` counter isolates those from real
+failures, and `tokens_consumed` counts the same tokens the Usage (legacy)
+dashboard charts. Swap in the premium-tier API key from Module 3 and the 429s
+disappear.
 ====
 
-While the loop runs, watch the dashboards:
+While the run executes, watch the dashboards:
 
 . Keep the observability dashboard open in a second browser tab.
 . Filter by your username and set the time window to *Last 5 minutes*.
