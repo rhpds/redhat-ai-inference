@@ -25,6 +25,86 @@
 #    read-only grant lands. `view` is read-only across all namespaces (no
 #    secrets) — acceptable for the workshop admin group; production would
 #    scope it further.
+# 4 + 5. The same COO gate also blocks the RHOAI operator's OWN reconciles —
+#    it is not just the maas-controller. IMPORTANT: the module PersesDashboards
+#    are NOT applied by the rhods-operator controller-manager but by the
+#    per-module operators, each under its own ServiceAccount in
+#    redhat-ods-applications: the dashboard module's dashboard-operator
+#    (dashboard-0-cluster-admin) and the kserve module's
+#    kserve-module-controller-manager (dashboard-2-llm-d-traffic-admin) —
+#    they reconcile the Dashboards/Kserves component CRs. Without these
+#    bindings both modules fail DeployFailed ("COO requires create permission
+#    on persesdashboards.authorization.observability.openshift.io in
+#    namespace redhat-ods-monitoring"), the Dashboards/Kserves CRs never go
+#    Ready, and the DSC never reaches Ready — observed on a fresh 3.6-GA
+#    install with COO v1.5.7, where the healthcheck fails on the
+#    DataScienceCluster check. The rhods-operator controller-manager binding
+#    is kept as well — it owns the DSC-level applies. Datasource bindings are
+#    included so the modules' PersesDatasource updates don't hit the same
+#    wall next.
+# 6 + 7 + 8. The odh-observability controller
+#    (redhat-ods-applications/odh-observability) is a second RHOAI writer
+#    under the same gate: its Monitoring reconcile applies the
+#    data-science-collector ServiceMonitor to redhat-ods-monitoring
+#    (gated on servicemonitors.authorization.observability.openshift.io —
+#    coo-servicemonitor-editor is COO's matching ClusterRole), and it applies
+#    module dashboards alongside the operator. Without the ServiceMonitor
+#    grant the AIPipelines module stays blocked on monitoring readiness.
+#
+# 9 - 11. A SECOND, narrower COO gate on ServiceMonitors: any ServiceMonitor
+#    using spec.endpoints[].bearerTokenFile (the Prometheus-operator scrape
+#    pattern the data-science-collector ServiceMonitor uses) additionally
+#    requires create/update on servicemonitors/bearertokenfile in the
+#    authorization.observability.openshift.io group, IN THE TARGET NAMESPACE.
+#    No COO-provided ClusterRole covers this one, so 9 defines our own (the
+#    "trusted writers" grant the policy's denial message itself prescribes)
+#    and 10 + 11 bind it to the two RHOAI writer SAs above. Without it the
+#    odh-observability Monitoring reconcile still fails on
+#    data-science-collector-monitor and the AIPipelines module stays blocked
+#    on monitoring readiness.
+# 12 - 14. The same Monitoring reconcile also applies the
+#    data-science-monitoringstack MonitoringStack, gated on
+#    monitoringstacks.authorization.observability.openshift.io — and the
+#    policy adds two further SAR checks for MonitoringStacks that select
+#    across namespaces (crossnamespace) or create ClusterRoleBindings
+#    (clusterrolebindings), which is what the collector's stack does. COO
+#    ships the three matching editor ClusterRoles; all three are bound to
+#    cover the full validation chain (each maps to one policy validation —
+#    plain write / namespaceSelector / createClusterRoleBindings).
+# 15 + 16. The Monitoring reconcile ALSO creates the Perses SERVER CR
+#    (perses.dev kind Perses — distinct from PersesDashboards/Datasources),
+#    gated on perses.authorization.observability.openshift.io. COO only
+#    covers this kind in a hash-named aggregated ClusterRole
+#    (cluster-observability-op-5S6f...) whose name changes between COO
+#    versions — binding that from Git is fragile, so 15 defines our own
+#    role and 16 binds it to both RHOAI writer SAs.
+# 17 + 18. The aipipelines module's ServiceMonitor
+#    (data-science-pipelines-operator-rhoai-service-monitor) is created by
+#    yet ANOTHER writer: the DSPO controller
+#    (redhat-ods-applications/data-science-pipelines-operator-controller-manager).
+#    Without the servicemonitor + bearertokenfile grants its MonitoringReady
+#    condition fails with the same COO denial and AIPipelinesReady — the last
+#    module gate on the DSC — never goes True.
+# 19. The DSPO ServiceMonitor scrapes DSPA operands across namespaces, so the
+#    policy's cross-namespace validation also demands
+#    servicemonitors/crossnamespace (COO's
+#    coo-servicemonitor-cross-namespace-editor covers both the base and the
+#    cross-namespace shadow resource).
+#
+# NOTE (usage-metrics pipeline, verified live): the TargetAllocator does NOT
+# need extra grants — the otel operator's generate-processors-* ClusterRoles
+# already give its SA monitoring.coreos.com SM/PM read + pod/service/endpoint
+# discovery. The limitador-metrics ServiceMonitor (monitoring.coreos.com,
+# nsSelector any:true) is picked up by the TA as soon as a Limitador service
+# with the app=limitador label exists — which only happens once Module 3
+# activates the tier's AuthPolicy (Kuadrant deploys Limitador then). Before
+# Module 3 the Usage (legacy) dashboard is legitimately empty; the e2e M6
+# check validates the full chain after the module flow mints keys and drives
+# traffic.
+#
+# Revisit when RHOAI ships COO-compliant RBAC for its own controllers
+# (odh-observability PR #130 and friends) — until then these bindings are
+# load-bearing for DSC Ready.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -58,6 +138,374 @@ subjects:
   - kind: ServiceAccount
     name: maas-controller
     namespace: redhat-ods-applications
+---
+# 4 — rhods-operator module dashboard applies (see header, items 4 + 5)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhods-operator-perses-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdashboard-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: redhat-ods-operator-controller-manager
+    namespace: redhat-ods-operator
+---
+# 5
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhods-operator-perses-datasource-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdatasource-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: redhat-ods-operator-controller-manager
+    namespace: redhat-ods-operator
+---
+# 4b — the dashboard module operator (applies dashboard-0-cluster-admin)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dashboard-operator-perses-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdashboard-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: dashboard-operator
+    namespace: redhat-ods-applications
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dashboard-operator-perses-datasource-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdatasource-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: dashboard-operator
+    namespace: redhat-ods-applications
+---
+# 5b — the kserve module operator (applies dashboard-2-llm-d-traffic-admin)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kserve-module-perses-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdashboard-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: kserve-module-controller-manager
+    namespace: redhat-ods-applications
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kserve-module-perses-datasource-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdatasource-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: kserve-module-controller-manager
+    namespace: redhat-ods-applications
+---
+# 6 — odh-observability controller dashboard applies (see header, items 6-8)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-perses-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdashboard-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 7
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-perses-datasource-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdatasource-editor-role
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 8 — ServiceMonitor applies for the data-science-collector Monitoring reconcile
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-servicemonitor-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: coo-servicemonitor-editor
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 9 — bearerTokenFile "trusted writer" grant (see header, items 9-11)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhoai-servicemonitor-bearertokenfile-writer
+rules:
+  - apiGroups:
+      - authorization.observability.openshift.io
+    resources:
+      - servicemonitors/bearertokenfile
+    verbs:
+      - create
+      - update
+---
+# 10
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-servicemonitor-bearertokenfile
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhoai-servicemonitor-bearertokenfile-writer
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 11
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhods-operator-servicemonitor-bearertokenfile
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhoai-servicemonitor-bearertokenfile-writer
+subjects:
+  - kind: ServiceAccount
+    name: redhat-ods-operator-controller-manager
+    namespace: redhat-ods-operator
+---
+# 17 — DSPO controller (aipipelines module ServiceMonitor writer)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dspo-servicemonitor-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: coo-servicemonitor-editor
+subjects:
+  - kind: ServiceAccount
+    name: data-science-pipelines-operator-controller-manager
+    namespace: redhat-ods-applications
+---
+# 18
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dspo-servicemonitor-bearertokenfile
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhoai-servicemonitor-bearertokenfile-writer
+subjects:
+  - kind: ServiceAccount
+    name: data-science-pipelines-operator-controller-manager
+    namespace: redhat-ods-applications
+---
+# 19 — cross-namespace ServiceMonitor gate (see header, item 19)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dspo-servicemonitor-cross-namespace-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: coo-servicemonitor-cross-namespace-editor
+subjects:
+  - kind: ServiceAccount
+    name: data-science-pipelines-operator-controller-manager
+    namespace: redhat-ods-applications
+---
+# 12 — MonitoringStack write gate (see header, items 12-14)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-monitoringstack-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: coo-monitoringstack-editor
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 13
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-monitoringstack-cross-namespace-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: coo-monitoringstack-cross-namespace-editor
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 14
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-monitoringstack-clusterwide-editor
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: coo-monitoringstack-clusterwide-editor
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 15 — Perses server CR write gate (see header, items 15 + 16)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhoai-perses-writer
+rules:
+  - apiGroups:
+      - authorization.observability.openshift.io
+    resources:
+      - perses
+    verbs:
+      - create
+      - update
+---
+# 16
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: odh-observability-perses-writer
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhoai-perses-writer
+subjects:
+  - kind: ServiceAccount
+    name: odh-observability
+    namespace: redhat-ods-applications
+---
+# 16b — same grant for the operator SA (module-owned Perses CRs)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhods-operator-perses-writer
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+    argocd.argoproj.io/sync-wave: "3"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhoai-perses-writer
+subjects:
+  - kind: ServiceAccount
+    name: redhat-ods-operator-controller-manager
+    namespace: redhat-ods-operator
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

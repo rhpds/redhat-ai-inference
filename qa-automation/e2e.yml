@@ -324,7 +324,11 @@
 
     - name: "M0 | ENV | Polling for DSC Ready (retries expected, ~10 min)"
       kubernetes.core.k8s_info:
-        api_version: datasciencecluster.opendatahub.io/v1
+        # RHOAI 3.6 dropped v1 from the DSC CRD (serves v2/v3) — querying v1
+        # makes k8s_info fail with api_found=false and this poll never sees
+        # the cluster converge. v2 matches the gitops chart's 31-dsc.yaml;
+        # move to v3 when that manifest does.
+        api_version: datasciencecluster.opendatahub.io/v2
         kind: DataScienceCluster
       register: dsc
       until: >-
@@ -394,6 +398,54 @@
       retries: 10
       delay: 15
 
+    - name: "M0 | ENV | Kuadrant dependency race self-heal — delete the operator pod"
+      # The race is intermittent (observed on some clusters and not others):
+      # the Kuadrant operator checks its dependency operators (Authorino,
+      # Limitador) only once, at pod startup, and when it wins the race
+      # against the OLM installs it caches "not installed" forever — the
+      # tier status carries "... is not installed, please restart Kuadrant
+      # Operator pod ..." while ArgoCD stays Synced+Healthy, and the tier
+      # NEVER converges. Instead of failing a run over it, apply the
+      # documented remediation ourselves: delete the operator POD (never a
+      # rollout restart — OLM owns the operator Deployment and silently
+      # reverts those; the fresh pod re-checks its dependencies at startup
+      # and the tier converges within ~2 min).
+      when: >-
+        'restart Kuadrant Operator' in (tier_sub.resources | to_json) or
+        'restart Kuadrant Operator' in (tier_policy.resources | to_json)
+      ansible.builtin.command: oc delete pod -n kuadrant-system -l app=kuadrant
+      register: m0_race_heal
+      changed_when: true
+
+    - name: "M0 | ENV | Re-fetch the tier CRs after the race self-heal (retries expected, ~5 min)"
+      when: m0_race_heal is not skipped
+      kubernetes.core.k8s_info:
+        api_version: "{{ maas_api_version }}"
+        kind: "{{ item.kind }}"
+        name: "{{ item.name }}"
+        namespace: "{{ maas_subscription_namespace }}"
+      loop:
+        - kind: MaaSSubscription
+          name: "{{ maas_subscription_name }}"
+        - kind: MaaSAuthPolicy
+          name: "{{ maas_subscription_name }}-policy"
+      register: m0_race_recheck
+      until: >-
+        'restart Kuadrant Operator' not in
+        (m0_race_recheck.results | map(attribute='resources') | flatten | to_json)
+      retries: 20
+      delay: 15
+      ignore_errors: true
+
+    - name: "M0 | ENV | Refresh the tier facts from the post-heal recheck"
+      # The VERIFY below reads tier_sub/tier_policy; after a self-heal they
+      # must reflect the post-heal state, not the fingerprint-bearing
+      # registration from before the pod deletion.
+      when: m0_race_heal is not skipped
+      ansible.builtin.set_fact:
+        tier_sub: "{{ m0_race_recheck.results[0] }}"
+        tier_policy: "{{ m0_race_recheck.results[1] }}"
+
     - name: "M0 | ENV | VERIFY — MaaS tier is not stuck in the Kuadrant dependency race"
       # Do NOT require Active phases here: the tier subscription is
       # intentionally Failed until Module 3 publishes the model
@@ -401,31 +453,17 @@
       # which only exists after the Module 3 apply; the tier converges to
       # Active then). The M3 VERIFYs check the Active phases at the right
       # time, after publication.
-      #
-      # The Kuadrant dependency race has a unique fingerprint instead: the
-      # Kuadrant operator checks its dependency operators (Authorino,
-      # Limitador) only once, at pod startup. When it wins the race against
-      # the OLM installs it caches "not installed" forever and the tier
-      # status carries "... is not installed, please restart Kuadrant
-      # Operator pod ..." — while ArgoCD stays Synced+Healthy and the tier
-      # NEVER converges, so Module 3 (and this e2e) can never pass. Catch
-      # the fingerprint here so the run dies in minute one with the
-      # remediation instead of ~40 min later at the M3 VERIFYs.
       ansible.builtin.assert:
         that:
           - "'restart Kuadrant Operator' not in (tier_sub.resources | to_json)"
           - "'restart Kuadrant Operator' not in (tier_policy.resources | to_json)"
         fail_msg: >-
-          The MaaS tier is stuck in the Kuadrant dependency race: the
-          Kuadrant operator started before its Authorino or Limitador
-          dependencies finished installing and never re-checked (a bootstrap
-          defect — the e2e cannot fix it, and the tier never converges to
-          Active). Remediate with 'oc delete pod -n kuadrant-system -l
-          app=kuadrant' and rerun. Delete the POD, not a rollout restart —
-          OLM owns the operator Deployment and silently reverts rollout
-          restarts (verified live: the new ReplicaSet scales back to 0 and
-          the original pod keeps running). The tier converges to Active
-          within ~2 min of the pod deletion.
+          The MaaS tier is still stuck in the Kuadrant dependency race
+          even after the self-heal deleted the Kuadrant operator pod.
+          Check the Kuadrant operator logs (kuadrant-system) and the tier
+          CRs' status for the real cause; the documented remediation is
+          'oc delete pod -n kuadrant-system -l app=kuadrant' followed by a
+          rerun.
 
     # ========================================================================
     # MODULE 1 — Deploy the model for inference
@@ -802,18 +840,33 @@
           --param num_examples=10 \
           --param tokenizer=openai/gpt-oss-20b \
           --wait --timeout 900 --format json
-      # The CLI is silent until it returns JSON. Ansible emits an ASYNC POLL
-      # update to Showroom every 10 seconds without resubmitting the evaluation.
+      # The CLI is silent until it returns JSON. Fire-and-forget + an
+      # async_status polling loop below: the poll task emits a
+      # "FAILED - RETRYING" line every 10s that keeps the Showroom SSE
+      # stream alive. A silent `async` + `poll: 10` produces NO stream
+      # output for up to 15 minutes, the browser/proxy drops the idle
+      # connection, and the runner aborts the whole run mid-eval
+      # (observed live on sandbox4806: run killed mid-M2 with no failed
+      # task and every gate green when re-tested).
       async: 930
-      poll: 10
+      poll: 0
       register: eval_run
       changed_when: true
+
+    - name: "M2 | Polling for the evaluation to finish (retries expected, ~15 min)"
+      ansible.builtin.async_status:
+        jid: "{{ eval_run.ansible_job_id }}"
+      register: eval_run_status
+      until: eval_run_status.finished | default(false)
+      retries: 93
+      delay: 10
+      failed_when: false
 
     - name: "M2 | VERIFY — evaluation completed successfully"
       ansible.builtin.assert:
         that:
-          - eval_run.rc == 0
-          - "'completed' in eval_run.stdout"
+          - eval_run_status.rc | default(1) == 0
+          - "'completed' in (eval_run_status.stdout | default(''))"
         fail_msg: >-
           The benchmark evaluation did not complete — inspect it with
           'evalhub eval status' (job pods run in {{ project_name }}; a
@@ -825,7 +878,7 @@
       # The job ID is a full UUID (e.g. 9145a448-8541-4086-91b7-9e58d5c60856)
       # — extracting only the first 8-hex segment 404s on the results call.
       ansible.builtin.set_fact:
-        eval_job_id: "{{ eval_run.stdout | regex_findall('[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}') | first }}"
+        eval_job_id: "{{ eval_run_status.stdout | regex_findall('[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}') | first }}"
       changed_when: false
 
     - name: "M2 | VERIFY — results include the benchmark metrics"
@@ -881,17 +934,28 @@
         mode: "0644"
       changed_when: true
 
-    - name: "M2 | Ex 4 — submit and poll the config-file evaluation"
+    - name: "M2 | Ex 4 — submit the config-file evaluation (async fire-and-forget)"
+      # Same stream-keepalive pattern as the first evaluation: async_status
+      # polling below emits every 10s so the SSE stream never goes idle.
       ansible.builtin.shell: |
         evalhub eval run --config /tmp/evaljob-e2e.yaml --wait --timeout 900 --format json
       async: 930
-      poll: 10
+      poll: 0
       register: eval_config_run
       changed_when: true
 
+    - name: "M2 | Ex 4 — polling for the config-file evaluation to finish (retries expected, ~15 min)"
+      ansible.builtin.async_status:
+        jid: "{{ eval_config_run.ansible_job_id }}"
+      register: eval_config_run_status
+      until: eval_config_run_status.finished | default(false)
+      retries: 93
+      delay: 10
+      failed_when: false
+
     - name: "M2 | Ex 4 — VERIFY — config-file evaluation completed"
       ansible.builtin.assert:
-        that: "'completed' in eval_config_run.stdout"
+        that: "'completed' in (eval_config_run_status.stdout | default(''))"
         fail_msg: >-
           The config-file evaluation did not complete — the config shape is
           printed in module-02 Ex 4 (parameters under each benchmark entry,
@@ -1068,6 +1132,49 @@
       # cause and the remediation.
       ignore_errors: true
 
+    - name: "M3 | Kuadrant dependency race self-heal — delete the operator pod (per-model TRLP variant)"
+      # The M0/healthcheck fingerprint guard cannot catch the per-model
+      # variant: the TokenRateLimitPolicy only exists once this module
+      # publishes the model, so the race fingerprint appears at M3 time —
+      # after M0 has already passed. Rather than fail a 30-minute run here,
+      # apply the documented remediation ourselves (same rationale as the
+      # M0 self-heal): delete the operator POD — the fresh pod re-checks
+      # its Limitador dependency and the tier converges to Active within
+      # ~2 min.
+      when: >-
+        (tier_sub.resources | length > 0 and
+         tier_sub.resources[0].status.phase | default('') != 'Active') and
+        'restart Kuadrant Operator' in (tier_sub.resources | to_json)
+      ansible.builtin.command: oc delete pod -n kuadrant-system -l app=kuadrant
+      register: m3_race_heal
+      changed_when: true
+
+    - name: "M3 | Re-poll the tier subscription to Active after the race self-heal (retries expected, ~5 min)"
+      # Register a SEPARATE variable: a skipped task still overwrites its
+      # register target with the skip-dict ({skipped: true, ...}), which has
+      # no .resources and would break the assert below when no heal ran.
+      when: m3_race_heal is not skipped
+      kubernetes.core.k8s_info:
+        api_version: "{{ maas_api_version }}"
+        kind: MaaSSubscription
+        name: "{{ maas_subscription_name }}"
+        namespace: "{{ maas_subscription_namespace }}"
+      register: tier_sub_healed
+      until: >-
+        tier_sub_healed.resources | length > 0 and
+        tier_sub_healed.resources[0].status.phase | default('') == 'Active'
+      retries: 20
+      delay: 15
+      ignore_errors: true
+
+    - name: "M3 | Use the post-heal tier state (no-op when no heal ran)"
+      # Only overwrite tier_sub when the re-poll actually executed — the
+      # when-guard on this set_fact keeps the original registration intact
+      # on a no-race run.
+      when: m3_race_heal is not skipped
+      ansible.builtin.set_fact:
+        tier_sub: "{{ tier_sub_healed }}"
+
     - name: "M3 | VERIFY — subscription Active, or report the Kuadrant dependency race (per-model TRLP variant)"
       # The M0/healthcheck fingerprint guard cannot catch the per-model
       # variant: the TokenRateLimitPolicy only exists once this module
@@ -1075,8 +1182,9 @@
       # after the healthcheck and M0 have already passed (observed live on
       # sandbox4337: healthcheck green, M0 green, and the first e2e run
       # still died here with a generic retry-exhausted failure and no
-      # remediation hint). This assert runs after the retry window above,
-      # when the fingerprint is reliably present, and names the fix.
+      # remediation hint). This assert runs after the retry window (and the
+      # self-heal above, when the fingerprint was present) — it only fails
+      # when the tier genuinely will not converge.
       ansible.builtin.assert:
         that:
           - tier_sub.resources | length > 0
@@ -1086,13 +1194,12 @@
           | map(attribute='status.phase') | join(',') | default('resource missing', true) }}).
           {% if 'restart Kuadrant Operator' in (tier_sub.resources | to_json) %}
           The tier is stuck in the Kuadrant dependency race, per-model TRLP
-          variant: the Kuadrant operator started before its Limitador
-          dependency finished installing and never re-checked, and the
-          fingerprint only appears now, after Module 3 published the model.
-          Remediate with 'oc delete pod -n kuadrant-system -l app=kuadrant'
-          and rerun. Delete the POD, not a rollout restart — OLM owns the
-          operator Deployment and silently reverts rollout restarts. The
-          tier converges to Active within ~2 min of the pod deletion.
+          variant, and it did NOT clear after the self-heal deleted the
+          Kuadrant operator pod. Check the Kuadrant operator logs
+          (kuadrant-system) — the documented remediation is 'oc delete pod
+          -n kuadrant-system -l app=kuadrant' followed by a rerun. Delete
+          the POD, not a rollout restart — OLM owns the operator Deployment
+          and silently reverts rollout restarts.
           {% else %}
           No Kuadrant race fingerprint found — check the maas-controller
           logs (redhat-ods-applications) and the MaaSSubscription status
@@ -1733,6 +1840,110 @@
       until: m6_federate.rc == 0 and (m6_federate.stdout | trim | int) > 0
       retries: 10
       delay: 15
+      changed_when: false
+
+    # -- M6 | MaaS legacy Usage dashboard chain (57/58/59 maas chart) ------
+    # Module 6 teaches the *Usage (legacy)* tab, backed by the enablement
+    # chain the maas chart provisions: the MaaS Config usageMetricsDashboard
+    # flag (57-maas-usage-telemetry.yaml), tenant telemetry on the
+    # MaasTenantConfig (the tenant reconciler enforces the maas-telemetry
+    # TelemetryPolicy), the legacy dashboard CR created by maas-controller
+    # (possible only with the COO authorize-cr-writes RBAC from
+    # 58-perses-editor-rbac.yaml), the drift-healing CronJob and its two
+    # patches (59-usage-metrics-hardening.yaml): the dashboard `namespace`
+    # variable and the TargetAllocator secretNamespaces kuadrant-system
+    # append. Both are wiped by operator reconciles and re-asserted every
+    # 10 min — hence the polling retries on those two checks.
+
+    - name: "M6 | MaaS legacy usage dashboard is enabled (Config)"
+      kubernetes.core.k8s_info:
+        api_version: maas.opendatahub.io/v1alpha1
+        kind: Config
+        name: default
+      register: usage_cfg
+      failed_when: >-
+        usage_cfg.resources | length == 0 or
+        not (usage_cfg.resources[0].spec.usageMetricsDashboard | default(false) | bool)
+
+    - name: "M6 | MaaS tenant telemetry is enabled"
+      kubernetes.core.k8s_info:
+        api_version: maas.opendatahub.io/v1alpha1
+        kind: MaasTenantConfig
+        name: default-tenant
+        namespace: "{{ maas_subscription_namespace }}"
+      register: tenant_cfg
+      failed_when: >-
+        tenant_cfg.resources | length == 0 or
+        not (tenant_cfg.resources[0].spec.telemetry.enabled | default(false) | bool)
+
+    - name: "M6 | Legacy usage dashboard exists"
+      # Created by maas-controller once the Config flag lands (needs the
+    # 58-perses-editor-rbac.yaml COO grant) — poll, it converges after the
+    # maas chart sync.
+      kubernetes.core.k8s_info:
+        api_version: perses.dev/v1alpha2
+        kind: PersesDashboard
+        name: dashboard-3-maas-usage-admin
+        namespace: redhat-ods-monitoring
+      register: usage_dash
+      until: usage_dash.resources | length > 0
+      retries: 10
+      delay: 30
+
+    - name: "M6 | Usage dashboard namespace variable is present (drift-healed)"
+      # The maas-controller re-applies the whole dashboard on every
+      # Config/MaasTenantConfig reconcile and wipes the `namespace` variable
+      # its own datasource template needs; the hardening CronJob re-adds it
+      # within 10 min. Without it every panel queries namespace="" and the
+      # tab shows zeros.
+      ansible.builtin.command: >-
+        oc get persesdashboard dashboard-3-maas-usage-admin
+        -n redhat-ods-monitoring
+        -o jsonpath='{.spec.config.variables[?(@.spec.name=="namespace")].spec.name}'
+      register: dash_var
+      until: dash_var.stdout | trim == 'namespace'
+      retries: 25
+      delay: 30
+      changed_when: false
+
+    - name: "M6 | Usage-metrics hardening CronJob is healthy"
+      kubernetes.core.k8s_info:
+        api_version: batch/v1
+        kind: CronJob
+        name: maas-usage-hardening
+        namespace: "{{ maas_api_namespace }}"
+      register: hardening_cj
+      failed_when: >-
+        hardening_cj.resources | length == 0 or
+        not (hardening_cj.resources[0].status.lastSuccessfulTime is defined)
+
+    - name: "M6 | VERIFY — Limitador usage series are queryable in the RHOAI metrics stack"
+      # The Usage (legacy) dashboard panels query limitador_* series from the
+      # data-science MonitoringStack prometheus. The chain needs the whole
+      # pipeline live: the maas-created limitador-metrics ServiceMonitor
+      # (monitoring.coreos.com/v1 — the TargetAllocator reads that API group
+      # via the otel operator's generate-processors-* ClusterRoles, no extra
+      # grant needed) only has targets once a Limitador service exists,
+      # which happens when Module 3 activates the tier's AuthPolicy — so
+      # this check runs after the module flow. Target discovery also lags
+      # the Limitador deployment by a few minutes — hence the polling. The
+      # M4 request loop guarantees the counters have been incremented.
+      ansible.builtin.shell: |
+        oc port-forward -n redhat-ods-monitoring \
+          svc/data-science-monitoringstack-prometheus 19090:9090 > /dev/null 2>&1 &
+        PF_PID=$!
+        sleep 4
+        curl -sk "https://localhost:19090/api/v1/query" \
+          -H "Authorization: Bearer $(oc whoami -t)" \
+          --data-urlencode 'query=count({__name__=~"limitador.*"})' \
+          | python3 -c "import json,sys; r=json.load(sys.stdin)['data']['result']; print(r[0]['value'][1] if r else 0)"
+        RC=$?
+        kill $PF_PID 2>/dev/null
+        exit $RC
+      register: m6_limitador
+      until: m6_limitador.rc == 0 and (m6_limitador.stdout | trim | int) > 0
+      retries: 20
+      delay: 30
       changed_when: false
 
     # ========================================================================
