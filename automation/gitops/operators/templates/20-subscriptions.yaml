@@ -116,7 +116,17 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
 spec:
   channel: stable
-  installPlanApproval: Automatic
+  # PINNED 2026-12-22: COO 1.5.7 breaks the RHOAI 3.6.0 odh-observability
+  # module — Monitoring default-monitoring sets COOVersionCompatible=False
+  # (VersionUnavailable: "Unable to determine the installed Cluster
+  # Observability Operator version"), reconcile fails, data-science-perses is
+  # never created and the RHOAI Observability dashboard 503s ("Unable to reach
+  # observability dashboards"). startingCSV alone does not hold with Automatic
+  # approval (OLM re-upgrades to channel latest), so hold at 1.5.6 with Manual
+  # approval and approve the pending InstallPlan after sync. Revert to
+  # Automatic + drop startingCSV once rhods-operator detects COO 1.5.7+.
+  installPlanApproval: Manual
+  startingCSV: cluster-observability-operator.v1.5.6
   name: cluster-observability-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace
