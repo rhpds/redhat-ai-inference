@@ -24,7 +24,7 @@ spec:
     - /metadata/labels/app.kubernetes.io~1instance
   source:
     repoURL: https://github.com/rhpds/redhat-ai-inference.git
-    targetRevision: rhoai-3.6-ga
+    targetRevision: main
     path: automation/gitops/observability
   destination:
     server: https://kubernetes.default.svc
