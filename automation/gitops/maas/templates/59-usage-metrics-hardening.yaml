@@ -123,12 +123,16 @@ spec:
                   MON=redhat-ods-monitoring
 
                   # 0) MaaS Config + tenant telemetry flags (operator-revert
-                  #    insurance for 57-maas-usage-telemetry.yaml)
+                  #    insurance for 57-maas-usage-telemetry.yaml).
+                  #    captureUser MUST be true: the legacy Usage dashboard
+                  #    filters authorized_calls_total{user!="", ...} — without
+                  #    the user label the tab renders zeros (verified
+                  #    2026-12-22, 56ktk). Matches the validated TMM reference.
                   oc patch configs.maas.opendatahub.io default --type=merge \
                     -p '{"spec":{"usageMetricsDashboard":true}}' >/dev/null
                   oc patch maastenantconfigs.maas.opendatahub.io default-tenant \
                     -n models-as-a-service --type=merge \
-                    -p '{"spec":{"telemetry":{"enabled":true,"metrics":{"captureOrganization":true,"captureUser":false,"captureGroup":false,"captureModelUsage":true}}}}' >/dev/null
+                    -p '{"spec":{"telemetry":{"enabled":true,"metrics":{"captureOrganization":true,"captureUser":true,"captureGroup":false,"captureModelUsage":true}}}}' >/dev/null
                   echo "config + tenant telemetry flags asserted"
 
                   # 1) TargetAllocator secretNamespaces: append kuadrant-system

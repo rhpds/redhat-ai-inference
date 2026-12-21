@@ -1,0 +1,177 @@
+---
+# Auto-healer for the OTel webhook / cert-manager boot race.
+#
+# THE RACE (observed live 2026-12-21 on the 3.6.0 upgrade wave, api.ocp.56ktk
+# sandbox4718): the opentelemetry-operator WEBHOOK deployment (a separate
+# Deployment from the controller-manager in redhat-ods-operator) caches
+# "cert-manager availability" at startup. When its pods boot while cert-manager
+# is mid-upgrade/unavailable, the admission webhook
+# vopentelemetrycollectorcreateupdatebeta.kb.io denies the
+# OpenTelemetryCollector redhat-ods-monitoring/data-science-collector forever:
+#   "mTLS is enabled with useCertManager but cert-manager is not available"
+# The odh-observability reconciler then fails every apply at the collector,
+# Perses never deploys, and the RHOAI Observability dashboard 503s
+# ("Unable to reach observability dashboards"). Restarting the WEBHOOK pods
+# fixes it — they rediscover cert-manager at boot. Environmental race, not
+# fixable in Git; automated here.
+#
+# Trigger — ALL must hold:
+#   1. odh-observability manager log contains "cert-manager is not available"
+#      within the look-back window (the precise admission-denial signature)
+#   2. cert-manager's aggregated API (/apis/cert-manager.io/v1) answers NOW —
+#      restarting while cert-manager is genuinely down cannot help
+#   3. webhook pods are older than MIN_AGE (anti-flap: never kill pods that
+#      are still booting, at most one recycle per pod generation)
+#
+# Scope: read-only everywhere except deleting opentelemetry-operator-webhook-*
+# pods in redhat-ods-operator. Every step idempotent; exits 0 when the
+# signature is absent (the normal case).
+#
+# Revert path: delete this file (CronJob + SA + Roles/RoleBindings are pruned
+# by ArgoCD).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-applications
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-applications
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-applications
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: otel-webhook-healer
+subjects:
+  - kind: ServiceAccount
+    name: otel-webhook-healer
+    namespace: redhat-ods-applications
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-operator
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-operator
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: otel-webhook-healer
+subjects:
+  - kind: ServiceAccount
+    name: otel-webhook-healer
+    namespace: redhat-ods-applications
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-applications
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: otel-webhook-healer
+        spec:
+          restartPolicy: Never
+          serviceAccountName: otel-webhook-healer
+          containers:
+            - name: heal
+              image: registry.redhat.io/openshift4/ose-cli-rhel9:latest
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -euo pipefail
+                  APPS=redhat-ods-applications
+                  OPS=redhat-ods-operator
+                  WINDOW=600      # look back 10 min (2 cron periods)
+                  MIN_AGE=600     # never recycle pods younger than this
+
+                  # 1) precise signature: recent admission denial in the
+                  #    odh-observability reconciler log
+                  if ! oc logs -n "$APPS" deploy/odh-observability -c manager \
+                       --since=${WINDOW}s 2>/dev/null | grep -q "cert-manager is not available"; then
+                    echo "no recent cert-manager denial; nothing to do"
+                    exit 0
+                  fi
+
+                  # 2) cert-manager healthy NOW? (raw probe of the aggregated
+                  #    API — what the webhook's discovery needs to see)
+                  if ! oc get --raw /apis/cert-manager.io/v1 >/dev/null 2>&1; then
+                    echo "cert-manager API genuinely unavailable; restart would not help; skipping"
+                    exit 0
+                  fi
+
+                  # 3) stale webhook pods only (anti-flap)
+                  NOW=$(date +%s)
+                  STALE=""
+                  for p in $(oc get pods -n "$OPS" -o name 2>/dev/null | grep "opentelemetry-operator-webhook-"); do
+                    CT=$(oc get "$p" -n "$OPS" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
+                    [ -z "$CT" ] && continue
+                    AGE=$(( NOW - $(date -d "$CT" +%s) ))
+                    if [ "$AGE" -ge "$MIN_AGE" ]; then
+                      STALE="$STALE ${p#pod/}"
+                    else
+                      echo "webhook pod ${p#pod/} is ${AGE}s old (< ${MIN_AGE}s); skipping it"
+                    fi
+                  done
+                  if [ -z "$STALE" ]; then
+                    echo "no webhook pods older than ${MIN_AGE}s; skipping (anti-flap)"
+                    exit 0
+                  fi
+
+                  # 4) recycle — new webhook pods rediscover cert-manager at boot
+                  oc delete pod -n "$OPS" $STALE
+                  echo "recycled stale opentelemetry-operator-webhook pods:$STALE (recent denial present, cert-manager healthy)"

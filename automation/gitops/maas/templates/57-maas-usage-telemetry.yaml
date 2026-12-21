@@ -18,9 +18,17 @@
 #   enabled=true makes the tenant reconciler enforce the TelemetryPolicy
 #   (maas-telemetry, 55-telemetrypolicy.yaml) and Istio Telemetry
 #   (latency-per-subscription); the metrics.* capture flags control the
-#   identity labels on the Limitador counters. captureUser/captureGroup stay
-#   false (Prometheus cardinality — keep the production-safe defaults even on
-#   the workshop cluster).
+#   identity labels on the Limitador counters. captureUser MUST stay true:
+#   the legacy Usage dashboard's own queries filter
+#   authorized_calls_total{user!="", user=~"$user", ...} — without the user
+#   label every series is filtered out and the tab renders zeros (verified
+#   2026-12-22 on the 56ktk workshop cluster). Cardinality is bounded by the
+#   lab's user count; matches the validated TMM reference (gitops-clusters
+#   maas-gateway-diagnosis), which notes the same identity is already in the
+#   usage logs via logs.captureUser=true. captureGroup stays false.
+#   captureOrganization=true and captureModelUsage=true are harmless extras
+#   on RHCL 1.4.x (TMM keeps model false only for the RHCL 1.5.2 shim
+#   strictness — kuadrant-gateway-monitoring.yaml).
 #
 # Drift note: a periodic CronJob (59-usage-metrics-hardening.yaml) re-asserts
 # both patches in case an operator reconcile regenerates either CR without
@@ -48,6 +56,6 @@ spec:
     enabled: true
     metrics:
       captureOrganization: true
-      captureUser: false
+      captureUser: true
       captureGroup: false
       captureModelUsage: true
