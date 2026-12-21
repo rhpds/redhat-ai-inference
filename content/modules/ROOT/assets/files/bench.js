@@ -15,8 +15,8 @@ if (!API_KEY)    throw new Error('Set OPENAI_API_KEY via -e');
 if (!MODEL_NAME) throw new Error('Set OPENAI_MODEL_NAME via -e');
 if (!BASE_URL)   throw new Error('Set OPENAI_BASE_URL via -e');
 
-const CONCURRENCY     = __ENV.CONCURRENCY     || '32';
-const REQUESTS_PER_VU = parseInt(__ENV.REQUESTS_PER_VU || '2', 10);
+const CONCURRENCY     = __ENV.CONCURRENCY     || '8';
+const REQUESTS_PER_VU = parseInt(__ENV.REQUESTS_PER_VU || '16', 10);
 const MAX_TOKENS      = parseInt(__ENV.MAX_TOKENS      || '2048', 10);
 const INSECURE        = (__ENV.INSECURE     || 'false') === 'true';
 const NO_KEEPALIVE    = (__ENV.NO_KEEPALIVE || 'false') === 'true';
@@ -66,6 +66,9 @@ const params = {
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 500;
+// ext_proc overflow / other unexpected rejections: log the first body so the
+// failure is diagnosable, but don't flood the terminal
+let warned = false;
 
 export function setup() {
   console.log(`URL: ${url}   model: ${MODEL_NAME}   max_tokens: ${MAX_TOKENS}`);
@@ -86,8 +89,9 @@ export function bench() {
   let res;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     res = http.post(url, payload, params);
-    // 429s are the point of this exercise — never retried, only counted
-    if (res.status === 200 || (res.status > 0 && res.status < 500)) break;
+    // any HTTP response is final — 429s and 5xx are never retried (retrying
+    // an overloaded gateway only amplifies the overload)
+    if (res.status > 0) break;
     if (attempt < MAX_RETRIES - 1) sleep(RETRY_DELAY_MS / 1000);
   }
 
@@ -95,6 +99,9 @@ export function bench() {
     rate_limited.add(1); // the module-3 token rate limit doing its job
   } else if (res.status === 200) {
     try { tokens_used.add(res.json('usage.total_tokens')); } catch (e) {}
+  } else if (res.status !== 0 && !warned) {
+    warned = true;
+    console.error(`unexpected status ${res.status}: ${String(res.body).slice(0, 200)}`);
   }
 
   check(res, {
