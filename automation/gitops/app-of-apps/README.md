@@ -25,6 +25,24 @@ Child apps are wave-ordered by the root: the root's sync waits for each child
 to go Healthy before creating the next, preserving the former cross-chart
 deployment order. Within a child app its own resource sync-waves apply.
 
+## No explicit default values in child Application manifests
+
+The child Application CRs here must not set default-valued fields explicitly —
+no `selfHeal: false` under `syncPolicy.automated`, and no `group: ""` on
+core-group `ignoreDifferences` entries (`group: apps` etc. is fine). The ArgoCD
+application controller rewrites these objects with a typed Go struct whose
+fields are `omitempty`, so every controller write strips `selfHeal: false` and
+`group: ""` from the live objects (watch the child apps' `metadata.generation`
+climb — it was 20–70 per half hour). The bootstrap parent then diffs its
+children against Git, sees the fields missing, and shows OutOfSync forever
+while every child is Synced/Healthy. This is upstream
+[argo-cd#3815](https://github.com/argoproj/argo-cd/issues/3815), open since
+v1.6 and still unfixed in OpenShift GitOps 1.18.6 (ArgoCD 3.x).
+
+Omitting the fields is semantically identical: omitted `selfHeal` *is* false,
+omitted `group` *is* the core group. Clicking Sync on bootstrap doesn't help —
+the sync re-applies the fields and the controller strips them again.
+
 ## bootstrap-infra shim (ansible-created root apps)
 
 The lab provisioning Ansible creates the root `bootstrap` Application pointing

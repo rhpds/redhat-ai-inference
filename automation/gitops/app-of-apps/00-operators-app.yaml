@@ -9,6 +9,13 @@
 # the former sync-waves enforced (operators -> RHOAI -> serving configs ->
 # MaaS -> model-serving -> observability). Within each child app its own
 # resource sync-waves apply.
+#
+# Convention — do NOT write explicit default values into these manifests
+# (`selfHeal: false`, `group: ""` on core-group ignores): the app controller's
+# typed rewrites strip zero-value fields from the live Application objects
+# (argo-cd#3815, open since 1.6, still in GitOps 1.18.6), so the bootstrap
+# parent diffs them as missing and shows OutOfSync forever. Omitting them is
+# semantically identical (omitted selfHeal = false; omitted group = core "").
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -29,7 +36,6 @@ spec:
   syncPolicy:
     automated:
       prune: true
-      selfHeal: false
     syncOptions:
       - RespectIgnoreDifferences=true
     retry:

@@ -18,7 +18,6 @@ spec:
   syncPolicy:
     automated:
       prune: true
-      selfHeal: false
     syncOptions:
       - RespectIgnoreDifferences=true
     retry:
@@ -30,7 +29,9 @@ spec:
   ignoreDifferences:
     # The gateway controller mutates ConfigMap data — keep the drift out of
     # the app status (carried over from the former root app).
-    - group: ""
-      kind: ConfigMap
+    # No explicit `group:` for core resources: `group: ""` is a zero value the
+    # app controller strips from live objects (argo-cd#3815), leaving the
+    # bootstrap parent permanently OutOfSync.
+    - kind: ConfigMap
       jsonPointers:
         - /data

@@ -31,7 +31,6 @@ spec:
   syncPolicy:
     automated:
       prune: true
-      selfHeal: false
     syncOptions:
       - RespectIgnoreDifferences=true
     retry:
