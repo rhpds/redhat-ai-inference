@@ -840,18 +840,33 @@
           --param num_examples=10 \
           --param tokenizer=openai/gpt-oss-20b \
           --wait --timeout 900 --format json
-      # The CLI is silent until it returns JSON. Ansible emits an ASYNC POLL
-      # update to Showroom every 10 seconds without resubmitting the evaluation.
+      # The CLI is silent until it returns JSON. Fire-and-forget + an
+      # async_status polling loop below: the poll task emits a
+      # "FAILED - RETRYING" line every 10s that keeps the Showroom SSE
+      # stream alive. A silent `async` + `poll: 10` produces NO stream
+      # output for up to 15 minutes, the browser/proxy drops the idle
+      # connection, and the runner aborts the whole run mid-eval
+      # (observed live on sandbox4806: run killed mid-M2 with no failed
+      # task and every gate green when re-tested).
       async: 930
-      poll: 10
+      poll: 0
       register: eval_run
       changed_when: true
+
+    - name: "M2 | Polling for the evaluation to finish (retries expected, ~15 min)"
+      ansible.builtin.async_status:
+        jid: "{{ eval_run.ansible_job_id }}"
+      register: eval_run_status
+      until: eval_run_status.finished | default(false)
+      retries: 93
+      delay: 10
+      failed_when: false
 
     - name: "M2 | VERIFY — evaluation completed successfully"
       ansible.builtin.assert:
         that:
-          - eval_run.rc == 0
-          - "'completed' in eval_run.stdout"
+          - eval_run_status.rc | default(1) == 0
+          - "'completed' in (eval_run_status.stdout | default(''))"
         fail_msg: >-
           The benchmark evaluation did not complete — inspect it with
           'evalhub eval status' (job pods run in {{ project_name }}; a
@@ -863,7 +878,7 @@
       # The job ID is a full UUID (e.g. 9145a448-8541-4086-91b7-9e58d5c60856)
       # — extracting only the first 8-hex segment 404s on the results call.
       ansible.builtin.set_fact:
-        eval_job_id: "{{ eval_run.stdout | regex_findall('[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}') | first }}"
+        eval_job_id: "{{ eval_run_status.stdout | regex_findall('[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}') | first }}"
       changed_when: false
 
     - name: "M2 | VERIFY — results include the benchmark metrics"
@@ -919,17 +934,28 @@
         mode: "0644"
       changed_when: true
 
-    - name: "M2 | Ex 4 — submit and poll the config-file evaluation"
+    - name: "M2 | Ex 4 — submit the config-file evaluation (async fire-and-forget)"
+      # Same stream-keepalive pattern as the first evaluation: async_status
+      # polling below emits every 10s so the SSE stream never goes idle.
       ansible.builtin.shell: |
         evalhub eval run --config /tmp/evaljob-e2e.yaml --wait --timeout 900 --format json
       async: 930
-      poll: 10
+      poll: 0
       register: eval_config_run
       changed_when: true
 
+    - name: "M2 | Ex 4 — polling for the config-file evaluation to finish (retries expected, ~15 min)"
+      ansible.builtin.async_status:
+        jid: "{{ eval_config_run.ansible_job_id }}"
+      register: eval_config_run_status
+      until: eval_config_run_status.finished | default(false)
+      retries: 93
+      delay: 10
+      failed_when: false
+
     - name: "M2 | Ex 4 — VERIFY — config-file evaluation completed"
       ansible.builtin.assert:
-        that: "'completed' in eval_config_run.stdout"
+        that: "'completed' in (eval_config_run_status.stdout | default(''))"
         fail_msg: >-
           The config-file evaluation did not complete — the config shape is
           printed in module-02 Ex 4 (parameters under each benchmark entry,
