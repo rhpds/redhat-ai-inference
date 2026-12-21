@@ -56,9 +56,11 @@ spec:
       name: maas-telemetry
       namespace: openshift-ingress
       jsonPointers:
-        # spec labels the tenant reconciler adds when telemetry is enabled
-        - /spec/metrics/default/labels/tenant_name
-        - /spec/metrics/default/labels/tenant_namespace
+        # the Kuadrant TelemetryPolicy controller re-formats the CEL label
+        # expressions (e.g. `X: ""` -> `X : ""`) on every reconcile, and the
+        # MaaS tenant reconciler adds tenant labels — the label map is
+        # reconciler-owned; edit label expressions via the reconcilers, not Git
+        - /spec/metrics/default/labels
         # the reconciler stamps the same tenant identity as metadata labels
         # (~1 = JSON-pointer escape for "/")
         - /metadata/labels/maas.opendatahub.io~1tenant-name
