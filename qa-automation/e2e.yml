@@ -1150,19 +1150,30 @@
       changed_when: true
 
     - name: "M3 | Re-poll the tier subscription to Active after the race self-heal (retries expected, ~5 min)"
+      # Register a SEPARATE variable: a skipped task still overwrites its
+      # register target with the skip-dict ({skipped: true, ...}), which has
+      # no .resources and would break the assert below when no heal ran.
       when: m3_race_heal is not skipped
       kubernetes.core.k8s_info:
         api_version: "{{ maas_api_version }}"
         kind: MaaSSubscription
         name: "{{ maas_subscription_name }}"
         namespace: "{{ maas_subscription_namespace }}"
-      register: tier_sub
+      register: tier_sub_healed
       until: >-
-        tier_sub.resources | length > 0 and
-        tier_sub.resources[0].status.phase | default('') == 'Active'
+        tier_sub_healed.resources | length > 0 and
+        tier_sub_healed.resources[0].status.phase | default('') == 'Active'
       retries: 20
       delay: 15
       ignore_errors: true
+
+    - name: "M3 | Use the post-heal tier state (no-op when no heal ran)"
+      # Only overwrite tier_sub when the re-poll actually executed — the
+      # when-guard on this set_fact keeps the original registration intact
+      # on a no-race run.
+      when: m3_race_heal is not skipped
+      ansible.builtin.set_fact:
+        tier_sub: "{{ tier_sub_healed }}"
 
     - name: "M3 | VERIFY — subscription Active, or report the Kuadrant dependency race (per-model TRLP variant)"
       # The M0/healthcheck fingerprint guard cannot catch the per-model
