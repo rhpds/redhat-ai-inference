@@ -91,6 +91,17 @@
 #    coo-servicemonitor-cross-namespace-editor covers both the base and the
 #    cross-namespace shadow resource).
 #
+# NOTE (usage-metrics pipeline, verified live): the TargetAllocator does NOT
+# need extra grants — the otel operator's generate-processors-* ClusterRoles
+# already give its SA monitoring.coreos.com SM/PM read + pod/service/endpoint
+# discovery. The limitador-metrics ServiceMonitor (monitoring.coreos.com,
+# nsSelector any:true) is picked up by the TA as soon as a Limitador service
+# with the app=limitador label exists — which only happens once Module 3
+# activates the tier's AuthPolicy (Kuadrant deploys Limitador then). Before
+# Module 3 the Usage (legacy) dashboard is legitimately empty; the e2e M6
+# check validates the full chain after the module flow mints keys and drives
+# traffic.
+#
 # Revisit when RHOAI ships COO-compliant RBAC for its own controllers
 # (odh-observability PR #130 and friends) — until then these bindings are
 # load-bearing for DSC Ready.

@@ -324,7 +324,11 @@
 
     - name: "M0 | ENV | Polling for DSC Ready (retries expected, ~10 min)"
       kubernetes.core.k8s_info:
-        api_version: datasciencecluster.opendatahub.io/v1
+        # RHOAI 3.6 dropped v1 from the DSC CRD (serves v2/v3) — querying v1
+        # makes k8s_info fail with api_found=false and this poll never sees
+        # the cluster converge. v2 matches the gitops chart's 31-dsc.yaml;
+        # move to v3 when that manifest does.
+        api_version: datasciencecluster.opendatahub.io/v2
         kind: DataScienceCluster
       register: dsc
       until: >-
@@ -1733,6 +1737,110 @@
       until: m6_federate.rc == 0 and (m6_federate.stdout | trim | int) > 0
       retries: 10
       delay: 15
+      changed_when: false
+
+    # -- M6 | MaaS legacy Usage dashboard chain (57/58/59 maas chart) ------
+    # Module 6 teaches the *Usage (legacy)* tab, backed by the enablement
+    # chain the maas chart provisions: the MaaS Config usageMetricsDashboard
+    # flag (57-maas-usage-telemetry.yaml), tenant telemetry on the
+    # MaasTenantConfig (the tenant reconciler enforces the maas-telemetry
+    # TelemetryPolicy), the legacy dashboard CR created by maas-controller
+    # (possible only with the COO authorize-cr-writes RBAC from
+    # 58-perses-editor-rbac.yaml), the drift-healing CronJob and its two
+    # patches (59-usage-metrics-hardening.yaml): the dashboard `namespace`
+    # variable and the TargetAllocator secretNamespaces kuadrant-system
+    # append. Both are wiped by operator reconciles and re-asserted every
+    # 10 min — hence the polling retries on those two checks.
+
+    - name: "M6 | MaaS legacy usage dashboard is enabled (Config)"
+      kubernetes.core.k8s_info:
+        api_version: maas.opendatahub.io/v1alpha1
+        kind: Config
+        name: default
+      register: usage_cfg
+      failed_when: >-
+        usage_cfg.resources | length == 0 or
+        not (usage_cfg.resources[0].spec.usageMetricsDashboard | default(false) | bool)
+
+    - name: "M6 | MaaS tenant telemetry is enabled"
+      kubernetes.core.k8s_info:
+        api_version: maas.opendatahub.io/v1alpha1
+        kind: MaasTenantConfig
+        name: default-tenant
+        namespace: "{{ maas_subscription_namespace }}"
+      register: tenant_cfg
+      failed_when: >-
+        tenant_cfg.resources | length == 0 or
+        not (tenant_cfg.resources[0].spec.telemetry.enabled | default(false) | bool)
+
+    - name: "M6 | Legacy usage dashboard exists"
+      # Created by maas-controller once the Config flag lands (needs the
+    # 58-perses-editor-rbac.yaml COO grant) — poll, it converges after the
+    # maas chart sync.
+      kubernetes.core.k8s_info:
+        api_version: perses.dev/v1alpha2
+        kind: PersesDashboard
+        name: dashboard-3-maas-usage-admin
+        namespace: redhat-ods-monitoring
+      register: usage_dash
+      until: usage_dash.resources | length > 0
+      retries: 10
+      delay: 30
+
+    - name: "M6 | Usage dashboard namespace variable is present (drift-healed)"
+      # The maas-controller re-applies the whole dashboard on every
+      # Config/MaasTenantConfig reconcile and wipes the `namespace` variable
+      # its own datasource template needs; the hardening CronJob re-adds it
+      # within 10 min. Without it every panel queries namespace="" and the
+      # tab shows zeros.
+      ansible.builtin.command: >-
+        oc get persesdashboard dashboard-3-maas-usage-admin
+        -n redhat-ods-monitoring
+        -o jsonpath='{.spec.config.variables[?(@.spec.name=="namespace")].spec.name}'
+      register: dash_var
+      until: dash_var.stdout | trim == 'namespace'
+      retries: 25
+      delay: 30
+      changed_when: false
+
+    - name: "M6 | Usage-metrics hardening CronJob is healthy"
+      kubernetes.core.k8s_info:
+        api_version: batch/v1
+        kind: CronJob
+        name: maas-usage-hardening
+        namespace: "{{ maas_api_namespace }}"
+      register: hardening_cj
+      failed_when: >-
+        hardening_cj.resources | length == 0 or
+        not (hardening_cj.resources[0].status.lastSuccessfulTime is defined)
+
+    - name: "M6 | VERIFY — Limitador usage series are queryable in the RHOAI metrics stack"
+      # The Usage (legacy) dashboard panels query limitador_* series from the
+      # data-science MonitoringStack prometheus. The chain has two silent
+      # failure modes this verifies: (a) the maas-created limitador-metrics
+      # ServiceMonitor is monitoring.coreos.com/v1 — the TargetAllocator
+      # cannot list that API group until the rhoai-ta-prometheus-cr-reader
+      # ClusterRoleBinding (58-perses-editor-rbac.yaml item 20) lands, and
+      # without it the ServiceMonitor is never scraped and the dashboard
+      # shows zeros; (b) the TargetAllocator discovers targets a few minutes
+      # after its RBAC/collector reconcile — hence the polling. The M4
+      # request loop guarantees the counters have been incremented.
+      ansible.builtin.shell: |
+        oc port-forward -n redhat-ods-monitoring \
+          svc/data-science-monitoringstack-prometheus 19090:9090 > /dev/null 2>&1 &
+        PF_PID=$!
+        sleep 4
+        curl -sk "https://localhost:19090/api/v1/query" \
+          -H "Authorization: Bearer $(oc whoami -t)" \
+          --data-urlencode 'query=count({__name__=~"limitador.*"})' \
+          | python3 -c "import json,sys; r=json.load(sys.stdin)['data']['result']; print(r[0]['value'][1] if r else 0)"
+        RC=$?
+        kill $PF_PID 2>/dev/null
+        exit $RC
+      register: m6_limitador
+      until: m6_limitador.rc == 0 and (m6_limitador.stdout | trim | int) > 0
+      retries: 20
+      delay: 30
       changed_when: false
 
     # ========================================================================
