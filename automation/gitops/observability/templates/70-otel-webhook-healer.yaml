@@ -31,18 +31,30 @@
 # cert-manager is NOT managed by this repo (pre-installed on pool clusters),
 # so sync-wave ordering cannot gate the race — this healer is the mitigation.
 #
+# THE RACE HAS TWO VICTIMS (observed live 2026-12-22 on sandbox4797): the
+# opentelemetry-operator CONTROLLER-manager pod (also in redhat-ods-operator)
+# caches the same negative cert-manager detection at startup. Healing only
+# the webhook unblocks collector CR creation, but the controller then never
+# issues the collector <-> targetallocator mTLS cert and the collector pod
+# sits in ContainerCreating forever on
+# "secret data-science-collector-ta-client-cert not found" — step 1b below
+# recycles the controller pod on that positive, window-free symptom.
+#
 # Steps — each independent and idempotent (no early exit between them):
 #   1. RECYCLE: denial in odh-observability log within WINDOW + cert-manager
 #      aggregated API answers NOW + webhook pods older than MIN_AGE
 #      (anti-flap) → delete those pods, then nudge the Monitoring CR.
+#   1b. CONTROLLER RECYCLE: cert-manager answers + collector CR exists +
+#       ta-client-cert secret missing + controller pods older than MIN_AGE
+#       → delete the controller pods, then nudge the Monitoring CR.
 #   2. FLUSH: Monitoring Ready=True + perses-0 younger than PERS_FRESH (a
 #      fresh recovery window) → annotate PersesDashboard CRs older than
 #      perses-0, once per recovery epoch (epoch = perses pod creation).
 #
 # Scope: read-only everywhere except deleting opentelemetry-operator-webhook-*
-# pods in redhat-ods-operator and metadata patches (Monitoring CR nudge,
-# PersesDashboard flush annotations). Exits 0 when nothing matches (the
-# normal case).
+# and opentelemetry-operator-controller-manager pods in redhat-ods-operator
+# and metadata patches (Monitoring CR nudge, PersesDashboard flush
+# annotations). Exits 0 when nothing matches (the normal case).
 #
 # Revert path: delete this file (CronJob + SA + Roles/RoleBindings are pruned
 # by ArgoCD).
@@ -136,6 +148,14 @@ rules:
   - apiGroups: ["perses.dev"]
     resources: ["persesdashboards"]
     verbs: ["get", "list", "patch"]
+  # step 1b (controller variant): the symptom check reads the collector CR
+  # and its ta-client-cert secret — get only, no write.
+  - apiGroups: ["opentelemetry.io"]
+    resources: ["opentelemetrycollectors"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -262,6 +282,50 @@ spec:
                     fi
                   else
                     echo "no recent cert-manager denial"
+                  fi
+
+                  # ---- step 1b: CONTROLLER variant of the same boot race.
+                  # The controller-manager pod (a separate Deployment in
+                  # redhat-ods-operator) caches the same negative
+                  # cert-manager detection at startup, and NOTHING recycles
+                  # it: step 1's webhook heal lets the collector CR be
+                  # created, but the controller never issues the collector
+                  # <-> targetallocator mTLS cert, so the collector pod sits
+                  # in ContainerCreating forever on
+                  # "secret data-science-collector-ta-client-cert not found"
+                  # (observed live 2026-12-22 on sandbox4797: webhook healed
+                  # at 05:25, collector still stuck 54 min later; the
+                  # controller's log carried zero "Cert-Manager is
+                  # available" lines). The symptom is positive and
+                  # window-free — no log-grep lottery: the collector CR
+                  # exists, cert-manager answers, but the cert secret does
+                  # not. Recycle the controller pod; it re-detects
+                  # cert-manager at boot and issues the cert.
+                  if oc get --raw /apis/cert-manager.io/v1 >/dev/null 2>&1 \
+                     && oc get opentelemetrycollector data-science-collector -n "$MON" >/dev/null 2>&1 \
+                     && ! oc get secret data-science-collector-ta-client-cert -n "$MON" >/dev/null 2>&1; then
+                    NOW=$(date +%s)
+                    CSTALE=""
+                    for p in $(oc get pods -n "$OPS" -o name 2>/dev/null | grep "opentelemetry-operator-controller-manager-"); do
+                      CT=$(oc get "$p" -n "$OPS" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
+                      [ -z "$CT" ] && continue
+                      AGE=$(( NOW - $(date -d "$CT" +%s) ))
+                      if [ "$AGE" -ge "$MIN_AGE" ]; then
+                        CSTALE="$CSTALE ${p#pod/}"
+                      else
+                        echo "controller pod ${p#pod/} is ${AGE}s old (< ${MIN_AGE}s); skipping it"
+                      fi
+                    done
+                    if [ -n "$CSTALE" ]; then
+                      oc delete pod -n "$OPS" $CSTALE
+                      echo "recycled stale opentelemetry-operator-controller-manager pods:$CSTALE (collector CR present, ta-client-cert missing, cert-manager healthy)"
+                      oc patch monitoring default-monitoring --type=merge \
+                        -p "{\"metadata\":{\"annotations\":{\"rhai.io/reconcile-nudge\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}}" >/dev/null 2>&1 \
+                        && echo "nudged Monitoring CR for immediate reconcile" \
+                        || echo "monitoring nudge skipped (rbac/cr unavailable)"
+                    else
+                      echo "ta-client-cert missing but no controller pods older than ${MIN_AGE}s (anti-flap)"
+                    fi
                   fi
 
                   # ---- step 2: flush perses-dashboard backoff after a fresh
