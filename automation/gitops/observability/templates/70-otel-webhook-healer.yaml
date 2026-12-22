@@ -15,17 +15,34 @@
 # fixes it — they rediscover cert-manager at boot. Environmental race, not
 # fixable in Git; automated here.
 #
-# Trigger — ALL must hold:
-#   1. odh-observability manager log contains "cert-manager is not available"
-#      within the look-back window (the precise admission-denial signature)
-#   2. cert-manager's aggregated API (/apis/cert-manager.io/v1) answers NOW —
-#      restarting while cert-manager is genuinely down cannot help
-#   3. webhook pods are older than MIN_AGE (anti-flap: never kill pods that
-#      are still booting, at most one recycle per pod generation)
+# THE FULL CHAIN (observed live 2026-12-22 on the fresh rdnd7 bootstrap —
+# fixing the webhook alone is NOT enough, two downstream stalls follow):
+#   (a) after the recycle the odh-observability reconciler sits idle on its
+#       error-backoff / reconcile tick for minutes even though its own
+#       webhook-probe already reports success → nudge the Monitoring CR
+#       (metadata patch) to force an immediate reconcile (was 3.5 min idle
+#       → 11 s after the nudge);
+#   (b) PersesDashboards GitOps-applied while perses was down leave the
+#       perses-operator workqueue in exponential backoff against
+#       "connection refused"; after recovery only CRs born post-fix
+#       reconcile and the console shows "No dashboards were found" →
+#       annotate the stale CRs (metadata touch re-queues them past the
+#       backoff; 9/10 dashboards flushed in <25 s).
+# cert-manager is NOT managed by this repo (pre-installed on pool clusters),
+# so sync-wave ordering cannot gate the race — this healer is the mitigation.
+#
+# Steps — each independent and idempotent (no early exit between them):
+#   1. RECYCLE: denial in odh-observability log within WINDOW + cert-manager
+#      aggregated API answers NOW + webhook pods older than MIN_AGE
+#      (anti-flap) → delete those pods, then nudge the Monitoring CR.
+#   2. FLUSH: Monitoring Ready=True + perses-0 younger than PERS_FRESH (a
+#      fresh recovery window) → annotate PersesDashboard CRs older than
+#      perses-0, once per recovery epoch (epoch = perses pod creation).
 #
 # Scope: read-only everywhere except deleting opentelemetry-operator-webhook-*
-# pods in redhat-ods-operator. Every step idempotent; exits 0 when the
-# signature is absent (the normal case).
+# pods in redhat-ods-operator and metadata patches (Monitoring CR nudge,
+# PersesDashboard flush annotations). Exits 0 when nothing matches (the
+# normal case).
 #
 # Revert path: delete this file (CronJob + SA + Roles/RoleBindings are pruned
 # by ArgoCD).
@@ -103,6 +120,67 @@ subjects:
     name: otel-webhook-healer
     namespace: redhat-ods-applications
 ---
+# redhat-ods-monitoring: read pods (perses-0 age) + patch PersesDashboard CRs
+# (backoff-flush annotations).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["perses.dev"]
+    resources: ["persesdashboards"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: otel-webhook-healer
+  namespace: redhat-ods-monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: otel-webhook-healer
+subjects:
+  - kind: ServiceAccount
+    name: otel-webhook-healer
+    namespace: redhat-ods-applications
+---
+# Monitoring CR is CLUSTER-SCOPED (services.platform.opendatahub.io, no
+# namespace) — the reconcile nudge needs a ClusterRole with patch.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-webhook-healer
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+rules:
+  - apiGroups: ["services.platform.opendatahub.io"]
+    resources: ["monitorings"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-webhook-healer
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: otel-webhook-healer
+subjects:
+  - kind: ServiceAccount
+    name: otel-webhook-healer
+    namespace: redhat-ods-applications
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -143,42 +221,88 @@ spec:
                   set -euo pipefail
                   APPS=redhat-ods-applications
                   OPS=redhat-ods-operator
+                  MON=redhat-ods-monitoring
                   WINDOW=600      # look back 10 min (2 cron periods)
                   MIN_AGE=600     # never recycle pods younger than this
+                  PERS_FRESH=1200 # perses younger than this = fresh recovery window (20 min)
 
-                  # 1) precise signature: recent admission denial in the
-                  #    odh-observability reconciler log
-                  if ! oc logs -n "$APPS" deploy/odh-observability -c manager \
+                  # ---- step 1: recycle OTel operator pods on the denial
+                  # signature, then nudge the Monitoring CR. Post-recycle the
+                  # odh-observability reconciler can idle for minutes on its
+                  # error-backoff/reconcile tick even though its own
+                  # webhook-probe already succeeded — a metadata patch forces
+                  # an immediate reconcile (rdnd7: 3.5 min idle -> 11 s).
+                  if oc logs -n "$APPS" deploy/odh-observability -c manager \
                        --since=${WINDOW}s 2>/dev/null | grep -q "cert-manager is not available"; then
-                    echo "no recent cert-manager denial; nothing to do"
-                    exit 0
-                  fi
-
-                  # 2) cert-manager healthy NOW? (raw probe of the aggregated
-                  #    API — what the webhook's discovery needs to see)
-                  if ! oc get --raw /apis/cert-manager.io/v1 >/dev/null 2>&1; then
-                    echo "cert-manager API genuinely unavailable; restart would not help; skipping"
-                    exit 0
-                  fi
-
-                  # 3) stale webhook pods only (anti-flap)
-                  NOW=$(date +%s)
-                  STALE=""
-                  for p in $(oc get pods -n "$OPS" -o name 2>/dev/null | grep "opentelemetry-operator-webhook-"); do
-                    CT=$(oc get "$p" -n "$OPS" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
-                    [ -z "$CT" ] && continue
-                    AGE=$(( NOW - $(date -d "$CT" +%s) ))
-                    if [ "$AGE" -ge "$MIN_AGE" ]; then
-                      STALE="$STALE ${p#pod/}"
+                    if oc get --raw /apis/cert-manager.io/v1 >/dev/null 2>&1; then
+                      NOW=$(date +%s)
+                      STALE=""
+                      for p in $(oc get pods -n "$OPS" -o name 2>/dev/null | grep "opentelemetry-operator-webhook-"); do
+                        CT=$(oc get "$p" -n "$OPS" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
+                        [ -z "$CT" ] && continue
+                        AGE=$(( NOW - $(date -d "$CT" +%s) ))
+                        if [ "$AGE" -ge "$MIN_AGE" ]; then
+                          STALE="$STALE ${p#pod/}"
+                        else
+                          echo "webhook pod ${p#pod/} is ${AGE}s old (< ${MIN_AGE}s); skipping it"
+                        fi
+                      done
+                      if [ -n "$STALE" ]; then
+                        oc delete pod -n "$OPS" $STALE
+                        echo "recycled stale opentelemetry-operator-webhook pods:$STALE (recent denial present, cert-manager healthy)"
+                      else
+                        echo "denial present but no webhook pods older than ${MIN_AGE}s (anti-flap)"
+                      fi
+                      oc patch monitoring default-monitoring --type=merge \
+                        -p "{\"metadata\":{\"annotations\":{\"rhai.io/reconcile-nudge\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}}" >/dev/null 2>&1 \
+                        && echo "nudged Monitoring CR for immediate reconcile" \
+                        || echo "monitoring nudge skipped (rbac/cr unavailable)"
                     else
-                      echo "webhook pod ${p#pod/} is ${AGE}s old (< ${MIN_AGE}s); skipping it"
+                      echo "cert-manager API genuinely unavailable; restart would not help; skipping"
                     fi
-                  done
-                  if [ -z "$STALE" ]; then
-                    echo "no webhook pods older than ${MIN_AGE}s; skipping (anti-flap)"
-                    exit 0
+                  else
+                    echo "no recent cert-manager denial"
                   fi
 
-                  # 4) recycle — new webhook pods rediscover cert-manager at boot
-                  oc delete pod -n "$OPS" $STALE
-                  echo "recycled stale opentelemetry-operator-webhook pods:$STALE (recent denial present, cert-manager healthy)"
+                  # ---- step 2: flush perses-dashboard backoff after a fresh
+                  # recovery. Dashboards GitOps-applied while perses was down
+                  # leave the perses-operator workqueue in exponential backoff
+                  # against "connection refused"; after recovery only CRs born
+                  # post-fix reconcile and the console shows "No dashboards
+                  # were found" (rdnd7: 9/10 stuck). A metadata annotation
+                  # re-queues them past the backoff. Trigger: Monitoring
+                  # Ready + perses-0 inside its fresh window; epoch-guarded by
+                  # the perses pod creation timestamp so each recovery
+                  # flushes exactly once.
+                  READY=$(oc get monitoring default-monitoring \
+                            -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+                  PERS_CT=$(oc get pod data-science-perses-0 -n "$MON" \
+                              -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
+                  if [ "$READY" = "True" ] && [ -n "$PERS_CT" ]; then
+                    NOW=$(date +%s)
+                    EPOCH=$(date -d "$PERS_CT" +%s)
+                    PERS_AGE=$(( NOW - EPOCH ))
+                    if [ "$PERS_AGE" -le "$PERS_FRESH" ]; then
+                      STUCK=""
+                      for d in $(oc get persesdashboards.perses.dev -n "$MON" -o name 2>/dev/null); do
+                        DCT=$(oc get "$d" -n "$MON" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)
+                        [ -z "$DCT" ] && continue
+                        [ $(( NOW - $(date -d "$DCT" +%s) )) -le "$PERS_AGE" ] && continue
+                        GOT=$(oc get "$d" -n "$MON" \
+                                -o jsonpath='{.metadata.annotations.rhai\.io/backoff-flush}' 2>/dev/null || true)
+                        [ "$GOT" = "$EPOCH" ] && continue
+                        STUCK="$STUCK $d"
+                      done
+                      if [ -n "$STUCK" ]; then
+                        oc annotate -n "$MON" $STUCK "rhai.io/backoff-flush=$EPOCH" --overwrite >/dev/null 2>&1 \
+                          && echo "flushed perses-dashboard backoff (epoch $EPOCH):$STUCK" \
+                          || echo "dashboard flush skipped (rbac)"
+                      else
+                        echo "no stale perses dashboards to flush"
+                      fi
+                    else
+                      echo "perses pod is ${PERS_AGE}s old (>= ${PERS_FRESH}s); not a fresh recovery; skipping flush"
+                    fi
+                  else
+                    echo "monitoring Ready=${READY:-?} / perses absent; skipping dashboard flush"
+                  fi
