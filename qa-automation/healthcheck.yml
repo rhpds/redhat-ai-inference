@@ -120,7 +120,13 @@
           the WEBHOOK PODS, not a rollout restart (OLM owns the Deployment) —
           then delete the odh-observability pod to reset its reconcile
           backoff. The collector is created within ~2 min and the DSC
-          converges on the next reconcile.
+          converges on the next reconcile. ALSO check the CONTROLLER variant
+          (the otel-webhook-healer only recycles the webhook): if the
+          collector CR exists but its pod is stuck in ContainerCreating on
+          "secret data-science-collector-ta-client-cert not found", the
+          controller-manager pod cached the same negative cert-manager check
+          — recycle it with 'oc delete pod -n redhat-ods-operator
+          -l app.kubernetes.io/name=opentelemetry-operator-controller-manager'.
 
     # -- Check 3: GPU worker node --------------------------------------------
     # Module 1 schedules the model server on the NVIDIA L4 24 GB GPU node
